@@ -27,11 +27,9 @@ jobs:
           ref: ${{ inputs.revision || github.sha }}
           persist-credentials: false
       - name: Check locked npm versions
-        uses: phillmac/PixivBatchDownloader/.github/actions/npm-compromise-scan@302b9abd4987790d9b6c0122ab7d2b1b911bdfea
+        uses: phillmac/npm-compromise-scan@872814bd96028b114f16d8e7238d54ec2935295b
         with:
           required-locks: |
             package-lock.json
-      - name: Exercise scanner regression fixtures
-        run: python3 -I -m unittest discover -s .github/actions/npm-compromise-scan -p 'test_*.py'
       - name: Verify npm accepts the committed lock
         run: npm ci --dry-run --ignore-scripts --no-audit --no-fund
