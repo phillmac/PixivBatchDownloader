@@ -25277,10 +25277,12 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony export */ });
 /* harmony import */ var _AutomationCommands__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./AutomationCommands */ "./src/ts/download/AutomationCommands.ts");
 /* harmony import */ var _AutomationCommandBindings__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ./AutomationCommandBindings */ "./src/ts/download/AutomationCommandBindings.ts");
-/* harmony import */ var _DownloadRecord__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ./DownloadRecord */ "./src/ts/download/DownloadRecord.ts");
-/* harmony import */ var _Resume__WEBPACK_IMPORTED_MODULE_3__ = __webpack_require__(/*! ./Resume */ "./src/ts/download/Resume.ts");
-/* harmony import */ var _store_Store__WEBPACK_IMPORTED_MODULE_4__ = __webpack_require__(/*! ../store/Store */ "./src/ts/store/Store.ts");
-/* harmony import */ var _setting_Settings__WEBPACK_IMPORTED_MODULE_5__ = __webpack_require__(/*! ../setting/Settings */ "./src/ts/setting/Settings.ts");
+/* harmony import */ var _MissingAssets__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ./MissingAssets */ "./src/ts/download/MissingAssets.ts");
+/* harmony import */ var _DownloadRecord__WEBPACK_IMPORTED_MODULE_3__ = __webpack_require__(/*! ./DownloadRecord */ "./src/ts/download/DownloadRecord.ts");
+/* harmony import */ var _Resume__WEBPACK_IMPORTED_MODULE_4__ = __webpack_require__(/*! ./Resume */ "./src/ts/download/Resume.ts");
+/* harmony import */ var _store_Store__WEBPACK_IMPORTED_MODULE_5__ = __webpack_require__(/*! ../store/Store */ "./src/ts/store/Store.ts");
+/* harmony import */ var _setting_Settings__WEBPACK_IMPORTED_MODULE_6__ = __webpack_require__(/*! ../setting/Settings */ "./src/ts/setting/Settings.ts");
+
 
 
 
@@ -25288,12 +25290,12 @@ __webpack_require__.r(__webpack_exports__);
 
 
 /** 用固定大小分块生成有序文件、账号及版本指纹，避免创建整份结果的 JSON 副本。 */
-async function batchDigest() {
+async function batchDigest(account) {
     const hash = async (s) => {
         const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
         return Array.from(new Uint8Array(bytes), (x) => x.toString(16).padStart(2, '0')).join('');
     };
-    const rows = _store_Store__WEBPACK_IMPORTED_MODULE_4__.store.result;
+    const rows = _store_Store__WEBPACK_IMPORTED_MODULE_5__.store.result;
     const parts = [];
     for (let i = 0; i < rows.length; i += 1000) {
         parts.push(await hash(JSON.stringify(rows
@@ -25302,23 +25304,24 @@ async function batchDigest() {
             r.id,
             r.type,
             r.original,
-            r[_setting_Settings__WEBPACK_IMPORTED_MODULE_5__.settings.imageSize],
+            r[_setting_Settings__WEBPACK_IMPORTED_MODULE_6__.settings.imageSize],
             r.ext,
             r.uploadDate,
         ]))));
     }
     return hash(JSON.stringify([
-        _store_Store__WEBPACK_IMPORTED_MODULE_4__.store.loggedUserID,
-        _setting_Settings__WEBPACK_IMPORTED_MODULE_5__.settings.imageSize,
-        _setting_Settings__WEBPACK_IMPORTED_MODULE_5__.settings.deduplication,
-        _setting_Settings__WEBPACK_IMPORTED_MODULE_5__.settings.DonotCrawlAlreadyDownloadedWorks,
-        _setting_Settings__WEBPACK_IMPORTED_MODULE_5__.settings.downloadUgoiraFirst,
+        account,
+        _setting_Settings__WEBPACK_IMPORTED_MODULE_6__.settings.imageSize,
+        _setting_Settings__WEBPACK_IMPORTED_MODULE_6__.settings.deduplication,
+        _setting_Settings__WEBPACK_IMPORTED_MODULE_6__.settings.DonotCrawlAlreadyDownloadedWorks,
+        _setting_Settings__WEBPACK_IMPORTED_MODULE_6__.settings.downloadUgoiraFirst,
         parts,
     ]));
 }
 /** 无写操作；只向隔离上下文提供已提交的、没有活动下载的断点。 */
 async function batchCheckpoint() {
     const { status: s, ready, downloadReady, token, url, } = await (0,_AutomationCommands__WEBPACK_IMPORTED_MODULE_0__.getAutomationCommands)();
+    const account = (0,_MissingAssets__WEBPACK_IMPORTED_MODULE_2__.assetScope)(_store_Store__WEBPACK_IMPORTED_MODULE_5__.store.loggedUserID);
     const d = s.durable;
     const c = s.controller;
     if (!ready ||
@@ -25328,10 +25331,10 @@ async function batchCheckpoint() {
         s.requiresReload ||
         s.managedArm ||
         s.managedOperation?.state === 'crawling' ||
-        _setting_Settings__WEBPACK_IMPORTED_MODULE_5__.settings.autoStartDownload ||
-        _setting_Settings__WEBPACK_IMPORTED_MODULE_5__.settings.bmkAfterDL ||
-        !_store_Store__WEBPACK_IMPORTED_MODULE_4__.store.loggedUserID ||
-        !_DownloadRecord__WEBPACK_IMPORTED_MODULE_2__.downloadRecord.writesSettled ||
+        _setting_Settings__WEBPACK_IMPORTED_MODULE_6__.settings.autoStartDownload ||
+        _setting_Settings__WEBPACK_IMPORTED_MODULE_6__.settings.bmkAfterDL ||
+        !account ||
+        !_DownloadRecord__WEBPACK_IMPORTED_MODULE_3__.downloadRecord.writesSettled ||
         c.busy ||
         c.downloading ||
         c.taskCount !== 0 ||
@@ -25345,7 +25348,7 @@ async function batchCheckpoint() {
         d.completed + d.pending !== d.total ||
         (s.phase === 'READY' && d.completed !== 0))
         return null;
-    const bits = await _Resume__WEBPACK_IMPORTED_MODULE_3__.resume.committedStates(d.id);
+    const bits = await _Resume__WEBPACK_IMPORTED_MODULE_4__.resume.committedStates(d.id);
     if (!bits || bits.length !== d.total)
         return null;
     let completed = 0;
@@ -25354,8 +25357,9 @@ async function batchCheckpoint() {
             completed++;
     if (completed !== d.completed)
         return null;
-    const digest = await batchDigest();
-    if (!_DownloadRecord__WEBPACK_IMPORTED_MODULE_2__.downloadRecord.writesSettled ||
+    const digest = await batchDigest(account);
+    if (!_DownloadRecord__WEBPACK_IMPORTED_MODULE_3__.downloadRecord.writesSettled ||
+        account !== (0,_MissingAssets__WEBPACK_IMPORTED_MODULE_2__.assetScope)(_store_Store__WEBPACK_IMPORTED_MODULE_5__.store.loggedUserID) ||
         token !== (0,_AutomationCommandBindings__WEBPACK_IMPORTED_MODULE_1__.getAutomationCommandBindings)().token ||
         url !== location.href.split('#')[0])
         return null;
@@ -25991,7 +25995,11 @@ class Download {
         // 按实际请求的版本检查，命中时不占用下载间隔，也不生成成功记录。
         const url = arg.result[_setting_Settings__WEBPACK_IMPORTED_MODULE_10__.settings.imageSize] || arg.result.original;
         if (arg.result.type !== 3 &&
-            (await this.missing({ account: _store_Store__WEBPACK_IMPORTED_MODULE_18__.store.loggedUserID, id: arg.id, url })) &&
+            (await this.missing({
+                account: (0,_MissingAssets__WEBPACK_IMPORTED_MODULE_19__.assetScope)(_store_Store__WEBPACK_IMPORTED_MODULE_18__.store.loggedUserID),
+                id: arg.id,
+                url,
+            })) &&
             url === (arg.result[_setting_Settings__WEBPACK_IMPORTED_MODULE_10__.settings.imageSize] || arg.result.original) &&
             !this.cancel) {
             // 缓存命中可能连续成千上万次，只刷新最近一条，跳过计数单独保留。
@@ -26220,7 +26228,7 @@ class Download {
                 this.missingURL = url;
             if (repeated404 || this.retry >= _Config__WEBPACK_IMPORTED_MODULE_13__.Config.retryMax) {
                 if (repeated404) {
-                    await this.missing({ account: _store_Store__WEBPACK_IMPORTED_MODULE_18__.store.loggedUserID, id: arg.id, url }, true);
+                    await this.missing({ account: (0,_MissingAssets__WEBPACK_IMPORTED_MODULE_19__.assetScope)(_store_Store__WEBPACK_IMPORTED_MODULE_18__.store.loggedUserID), id: arg.id, url }, true);
                     if (this.cancel)
                         return;
                 }
@@ -31382,14 +31390,37 @@ const mergeNovelFileName = new MergeNovelFileName();
 __webpack_require__.r(__webpack_exports__);
 /* harmony export */ __webpack_require__.d(__webpack_exports__, {
 /* harmony export */   assetKey: () => (/* binding */ assetKey),
+/* harmony export */   assetScope: () => (/* binding */ assetScope),
 /* harmony export */   missingAssetRequest: () => (/* binding */ missingAssetRequest),
 /* harmony export */   missingLifetime: () => (/* binding */ missingLifetime)
 /* harmony export */ });
+/** 只有页面明确声明未登录时才允许独立的访客记录，不能把未知账号当作访客。 */
+function assetScope(account) {
+    if (typeof account !== 'string')
+        return '';
+    if (/^[1-9]\d*$/.test(account))
+        return account;
+    if (account !== '' ||
+        typeof document === 'undefined' ||
+        document.location?.hostname !== 'www.pixiv.net')
+        return '';
+    const script = document.head?.querySelector('script#gtag-script')?.textContent;
+    if (!script || script.length > 32768)
+        return '';
+    const login = [...script.matchAll(/"login"\s*:\s*"([^"]*)"/g)];
+    const id = [...script.matchAll(/"user_id"\s*:\s*"([^"]*)"/g)];
+    return login.length === 1 &&
+        login[0][1] === 'no' &&
+        id.length === 1 &&
+        id[0][1] === ''
+        ? 'signed-out'
+        : '';
+}
 /** 只接受精确的 CDN 版本。不能把查询凭据或任意外部 URL 写入数据库。 */
 function assetKey(asset) {
     if (!asset ||
         typeof asset.account !== 'string' ||
-        !/^[1-9]\d*$/.test(asset.account) ||
+        (asset.account !== 'signed-out' && !/^[1-9]\d*$/.test(asset.account)) ||
         typeof asset.id !== 'string' ||
         !/^\d+_(?:p\d+|ugoira)$/.test(asset.id) ||
         typeof asset.url !== 'string' ||

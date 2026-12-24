@@ -537,14 +537,37 @@ function trimDiagnosticEvents(events) {
 __webpack_require__.r(__webpack_exports__);
 /* harmony export */ __webpack_require__.d(__webpack_exports__, {
 /* harmony export */   assetKey: () => (/* binding */ assetKey),
+/* harmony export */   assetScope: () => (/* binding */ assetScope),
 /* harmony export */   missingAssetRequest: () => (/* binding */ missingAssetRequest),
 /* harmony export */   missingLifetime: () => (/* binding */ missingLifetime)
 /* harmony export */ });
+/** 只有页面明确声明未登录时才允许独立的访客记录，不能把未知账号当作访客。 */
+function assetScope(account) {
+    if (typeof account !== 'string')
+        return '';
+    if (/^[1-9]\d*$/.test(account))
+        return account;
+    if (account !== '' ||
+        typeof document === 'undefined' ||
+        document.location?.hostname !== 'www.pixiv.net')
+        return '';
+    const script = document.head?.querySelector('script#gtag-script')?.textContent;
+    if (!script || script.length > 32768)
+        return '';
+    const login = [...script.matchAll(/"login"\s*:\s*"([^"]*)"/g)];
+    const id = [...script.matchAll(/"user_id"\s*:\s*"([^"]*)"/g)];
+    return login.length === 1 &&
+        login[0][1] === 'no' &&
+        id.length === 1 &&
+        id[0][1] === ''
+        ? 'signed-out'
+        : '';
+}
 /** 只接受精确的 CDN 版本。不能把查询凭据或任意外部 URL 写入数据库。 */
 function assetKey(asset) {
     if (!asset ||
         typeof asset.account !== 'string' ||
-        !/^[1-9]\d*$/.test(asset.account) ||
+        (asset.account !== 'signed-out' && !/^[1-9]\d*$/.test(asset.account)) ||
         typeof asset.id !== 'string' ||
         !/^\d+_(?:p\d+|ugoira)$/.test(asset.id) ||
         typeof asset.url !== 'string' ||
