@@ -205,3 +205,37 @@ test('duplicate summary retains the count and only the most recent links', () =>
   assert.match(message, /total 1 /)
   assert.doesNotMatch(message, /\[499\]/)
 })
+
+test('signed-out metadata stays separate from authenticated and unknown contexts', () => {
+  let textContent = '{"login":"no","user_id":""}'
+  const document = {
+    location: { hostname: 'www.pixiv.net' },
+    head: { querySelector: () => ({ textContent }) },
+  }
+  const { assetScope, assetKey } = diagnosticsLoader(
+    vm.createContext({ document })
+  )('download/MissingAssets.ts')
+  const item = {
+    id: '123_p0',
+    url: 'https://i.pximg.net/img-original/img/2026/01/01/00/00/00/123_p0.png',
+  }
+  assert.equal(assetScope(''), 'signed-out')
+  assert.equal(assetScope('416'), '416')
+  assert.notEqual(
+    assetKey({ ...item, account: assetScope('') })[0],
+    assetKey({ ...item, account: assetScope('416') })[0]
+  )
+  for (const content of [
+    '',
+    '{"login":"no"}',
+    '{"login":"yes","user_id":""}',
+    '{"login":"no","user_id":"416"}',
+    '{"login":"no","login":"yes","user_id":""}',
+  ]) {
+    textContent = content
+    assert.equal(assetScope(''), '')
+  }
+  textContent = '{"login":"no","user_id":""}'
+  document.location.hostname = 'example.org'
+  assert.equal(assetScope(''), '')
+})

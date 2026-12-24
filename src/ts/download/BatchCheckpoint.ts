@@ -1,12 +1,13 @@
 import { getAutomationCommands } from './AutomationCommands'
 import { getAutomationCommandBindings } from './AutomationCommandBindings'
+import { assetScope } from './MissingAssets'
 import { downloadRecord } from './DownloadRecord'
 import { resume } from './Resume'
 import { store } from '../store/Store'
 import { settings } from '../setting/Settings'
 
 /** 用固定大小分块生成有序文件、账号及版本指纹，避免创建整份结果的 JSON 副本。 */
-async function batchDigest() {
+async function batchDigest(account: string) {
   const hash = async (s: string) => {
     const bytes = await crypto.subtle.digest(
       'SHA-256',
@@ -38,7 +39,7 @@ async function batchDigest() {
   }
   return hash(
     JSON.stringify([
-      store.loggedUserID,
+      account,
       settings.imageSize,
       settings.deduplication,
       settings.DonotCrawlAlreadyDownloadedWorks,
@@ -57,6 +58,7 @@ export async function batchCheckpoint() {
     token,
     url,
   } = await getAutomationCommands()
+  const account = assetScope(store.loggedUserID)
   const d = s.durable
   const c = s.controller
   if (
@@ -69,7 +71,7 @@ export async function batchCheckpoint() {
     s.managedOperation?.state === 'crawling' ||
     settings.autoStartDownload ||
     settings.bmkAfterDL ||
-    !store.loggedUserID ||
+    !account ||
     !downloadRecord.writesSettled ||
     c.busy ||
     c.downloading ||
@@ -90,9 +92,10 @@ export async function batchCheckpoint() {
   let completed = 0
   for (const bit of bits) if (bit === '1') completed++
   if (completed !== d.completed) return null
-  const digest = await batchDigest()
+  const digest = await batchDigest(account)
   if (
     !downloadRecord.writesSettled ||
+    account !== assetScope(store.loggedUserID) ||
     token !== getAutomationCommandBindings().token ||
     url !== location.href.split('#')[0]
   )

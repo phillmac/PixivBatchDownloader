@@ -24,7 +24,7 @@ import { states } from '../store/States'
 import { Tools } from '../Tools'
 import { downloadStates } from './DownloadStates'
 import { store } from '../store/Store'
-import { assetKey, MissingAsset } from './MissingAssets'
+import { assetKey, assetScope, MissingAsset } from './MissingAssets'
 import { downloadInterval } from './DownloadInterval'
 import { downloadDiagnostics } from './DownloadDiagnostics'
 import { NovelMeta, Result } from '../store/StoreType'
@@ -163,7 +163,11 @@ class Download {
     const url = arg.result[settings.imageSize] || arg.result.original
     if (
       arg.result.type !== 3 &&
-      (await this.missing({ account: store.loggedUserID, id: arg.id, url })) &&
+      (await this.missing({
+        account: assetScope(store.loggedUserID),
+        id: arg.id,
+        url,
+      })) &&
       url === (arg.result[settings.imageSize] || arg.result.original) &&
       !this.cancel
     ) {
@@ -434,7 +438,7 @@ class Download {
       if (repeated404 || this.retry >= Config.retryMax) {
         if (repeated404) {
           await this.missing(
-            { account: store.loggedUserID, id: arg.id, url },
+            { account: assetScope(store.loggedUserID), id: arg.id, url },
             true
           )
           if (this.cancel) return

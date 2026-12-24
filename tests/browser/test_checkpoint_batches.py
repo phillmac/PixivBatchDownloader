@@ -37,13 +37,20 @@ SEED = """async options => {
 
 def main():
     attempts = collections.Counter()
+    guest = False
 
     def route(r):
         url = r.request.url
         if url == URL:
+            if guest:
+                head = '<script id="gtag-script">window.testPage={"login":"no","user_id":""}</script>'
+                body = '<a href="/login.php">Login</a>'
+            else:
+                head = ''
+                body = '<span id="qualtrics_user-id">1234567</span>'
             r.fulfill(status=200, content_type="text/html", body=(
-                '<html lang="en"><head><title>Fixture</title></head>'
-                '<body><span id="qualtrics_user-id">1234567</span><div id="root"></div></body></html>'))
+                '<html lang="en"><head><title>Fixture</title>'+head+'</head>'
+                '<body>'+body+'<div id="root"></div></body></html>'))
         elif url.startswith("https://i.pximg.net/img-original/img/"):
             name = url.rsplit("/", 1)[1]
             attempts[name] += 1
@@ -197,6 +204,7 @@ def main():
                     # Drive a burst of cached skips through the real worker and DOM.
                     attempts.clear()
                     contexts.clear()
+                    guest = True
                     task = page.evaluate(SEED, {"count":2204,"start":10000})
                     page.reload()
                     page.wait_for_timeout(1500)
@@ -214,7 +222,7 @@ def main():
                       const prefix='https://i.pximg.net/img-original/img/2026/01/01/00/00/00/'
                       for(let n=10000;n<12204;n++) {
                         const id=n+'_p0'
-                        store.put({status:404,seen,expires:seen+30*86400000},['1234567',id,prefix+id+'.jpg'])
+                        store.put({status:404,seen,expires:seen+30*86400000},['signed-out',id,prefix+id+'.jpg'])
                       }
                       await new Promise((ok,fail)=>{tx.oncomplete=ok;tx.onabort=()=>fail(tx.error)})
                       db.close()
@@ -232,7 +240,22 @@ def main():
                               document.querySelectorAll('#logArea .logContent > span').length]
                     })()""")
                     assert stats[:3] == [0,0,1] and 1 <= stats[3] <= 20, stats
-                    print("PASS: 2200 cache hits, zero requests or retained tasks, log rows", stats[3])
+                    print("PASS: 2200 guest cache hits, zero requests or retained tasks, log rows", stats[3])
+                    # Signing in preserves progress but breaks cross-account admission.
+                    guest = False
+                    contexts.clear()
+                    page.reload()
+                    page.wait_for_timeout(1500)
+                    isolated = next(c["id"] for c in reversed(contexts) if c["origin"].startswith("chrome-extension://"))
+                    signed = checkpoint()
+                    assert signed["bits"] == end["bits"] and signed["taskId"] == end["taskId"]
+                    assert signed["digest"] != end["digest"]
+                    req.update(token=signed["token"])
+                    req["batch"].update(queueIdentity=signed["queueIdentity"], completed=2202, limit=1)
+                    assert evaluate("__PBD_AUTOMATION_COMMAND__("+json.dumps(req)+")")["outcome"] == "accepted"
+                    assert checkpoint()["completed"] == 2203
+                    assert attempts == {"12202_p0.jpg": 2}, attempts
+                    print("PASS: signed-out misses cannot suppress a signed-in download")
                 assert not errors, errors
             finally:
                 ctx.close()
