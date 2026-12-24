@@ -14,6 +14,8 @@ class ShowDuplicateLog {
     this.bindEvents()
   }
 
+  /** 保留总数，最多显示最近的 200 个链接，避免单个日志插槽无限增长。 */
+  private total = 0
   private records: string[] = []
 
   private delayReset = false
@@ -29,6 +31,8 @@ class ShowDuplicateLog {
           '',
           skipData.type === 3 ? 'novel' : 'artwork'
         )
+        this.total++
+        if (this.records.length >= 200) this.records.shift()
         this.records.push(link)
         this.output()
       }
@@ -49,6 +53,8 @@ class ShowDuplicateLog {
           // 在抓取完成和下载停止时，立即清除保存的记录
           // 因为此时之前的记录已经完全没用了
           this.records = []
+          this.total = 0
+          this.delayReset = false
         }
       })
     })
@@ -62,12 +68,15 @@ class ShowDuplicateLog {
     const msg =
       `<span style="color:${Colors.textWarning}">${lang.transl(
         '_因为不下载重复文件跳过了x个文件',
-        this.records.length.toString()
-      )} : </span><br>` + this.records.join(', ')
+        this.total.toString()
+      )} : </span><br>` +
+      (this.total > this.records.length ? '… ' : '') +
+      this.records.join(', ')
     log.log(msg, 'showDuplicateLog')
 
     if (this.delayReset) {
       this.records = []
+      this.total = 0
       this.delayReset = false
     }
   }

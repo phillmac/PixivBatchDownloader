@@ -29,6 +29,7 @@ queue generations, pacing, resumable downloads and final membership checks.
 | PPBD-02 | Diagnostic routing, byte budgets, immutable capture and tab identity | Merged #25; source only, not deployed | Competing unrelated listener cannot win replies; snapshots/storage bounded by bytes; captured timeline stable across await; equal per-tab IDs isolated |
 | PPBD-03 | Terminal diagnostic lifecycle audit | Five-path candidate: 309 full tests pass; review/deployment pending | Conversion errors, skip advancement, worker delivery, retry handoff and lease loss each classified, tested and fixed or proven superseded |
 | PPBD-04 | Automated validation and paired release manifest | Recommended next | Standard test/typecheck/non-mutating-format scripts, CI, webpack/package and ZIP/dist/static-worker equality; explicit candidate/deployed provenance |
+| PPBD-05 | [Bounded downloads](bounded-downloads.md) | Candidate with offline restart and replay tests | Verify the paired runner, account, saved membership, actual working set and pacing at an idle boundary before rollout |
 | UPSTREAM-01 | Selective upstream sync | Open; latest upstream not reviewed here | Inspect commits individually and include only worthwhile compatible changes; no blanket merge |
 | SPA-22 | Search list-page/SPA navigation PR #22 | DEFERRED by user | Reproduce against current build in isolated/idle browser; do not mix into active bookmark work |
 

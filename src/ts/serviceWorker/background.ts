@@ -1,3 +1,4 @@
+import { missingAssetRequest, MissingAsset } from '../download/MissingAssets'
 import { handleSettingPatch } from './SettingPersistence'
 import './CrawlRateCoordinator'
 import './ManageFollowing'
@@ -470,6 +471,22 @@ browser.runtime.onMessage.addListener(async function (
   const settingPatch = handleSettingPatch(msg)
   if (settingPatch) return settingPatch
 
+  if (
+    tabId !== undefined &&
+    msg &&
+    typeof msg === 'object' &&
+    'msg' in msg &&
+    (msg.msg === 'ppbd_check_404' || msg.msg === 'ppbd_record_404') &&
+    'asset' in msg
+  ) {
+    return missingAssetRequest(
+      msg.asset as MissingAsset,
+      msg.msg === 'ppbd_record_404'
+    ).catch((error: unknown) => {
+      console.warn('404 cache unavailable', error)
+      return false
+    })
+  }
   if (isDownloadDiagnosticMessage(msg)) {
     if (msg.msg === 'get_download_worker_diagnostics') {
       if (tabId === undefined) return { unavailable: true, reason: 'no-tab-id' }
@@ -763,11 +780,12 @@ if (!Config.downloadsAPIDisabled) {
           { browserDownloadId: detail.id, error: err }
         )
         // 当保存一个文件出错时，从任务记录列表里删除它，以便前台重试下载
-        const idIndex = idList[_dlData.tabId].findIndex(
-          (val) => val === _dlData.id
-        )
-        idList[_dlData.tabId][idIndex] = ''
-        setData({ idList })
+        const list = idList[_dlData.tabId]
+        const idIndex = list?.indexOf(_dlData.id) ?? -1
+        if (!_dlData.noReply && idIndex >= 0) {
+          list.splice(idIndex, 1)
+          setData({ idList })
+        }
       }
 
       if (msg) {
@@ -792,7 +810,6 @@ if (!Config.downloadsAPIDisabled) {
         revokeBlobURL(_dlData?.blobURLBack)
         // 删除保存的数据
         delete dlData[detail.id]
-        dlData[detail.id] = null
       }
     }
   })

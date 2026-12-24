@@ -4,12 +4,15 @@ export interface TaskList {
   [id: string]: {
     index: number
     progressBarIndex: number
+    diagnosticId?: string
   }
 }
 
 export interface downloadArgument {
   id: string
   result: Result
+  /** 异步返回时确认原任务仍占有此槽。 */
+  isCurrent?: () => boolean
   index: number
   progressBarIndex: number
   taskBatch: number
@@ -64,6 +67,7 @@ export interface DonwloadSkipData {
     | 'color'
     | 'widthHeight'
     | '404'
+    | 'cached404'
     | '500'
     | 'excludedType'
 }

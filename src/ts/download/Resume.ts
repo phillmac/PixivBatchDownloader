@@ -157,6 +157,34 @@ class Resume {
     }
   }
 
+  /** 只在批次边界读取整份状态。事务提交后逐项比对，不能只相信完成数。 */
+  public async committedStates(id: number) {
+    await this.ready
+    const [meta, saved] = (await this.IDB.getMany([
+      { storeName: this.metaName, key: id },
+      { storeName: this.statesName, key: id },
+    ])) as [TaskMeta | null, TaskStates | null]
+    if (
+      !this.currentMeta ||
+      this.currentMeta.id !== id ||
+      this.taskId !== id ||
+      !meta ||
+      meta.id !== id ||
+      meta.url !== this.getURL() ||
+      !saved ||
+      saved.id !== id ||
+      saved.states.length !== store.result.length ||
+      saved.states.length !== downloadStates.states.length ||
+      saved.states.some(
+        (state, index) =>
+          (state !== 1 && state !== -1) ||
+          state !== downloadStates.states[index]
+      )
+    )
+      return null
+    return saved.states.map((state) => (state === 1 ? '1' : '0')).join('')
+  }
+
   // 初始化数据库，获取数据库对象
   private async initDB() {
     // 在升级事件里创建表和索引
@@ -254,7 +282,11 @@ class Resume {
     }
 
     // 当有文件下载完成或者跳过下载时，更新下载状态
-    const saveEv = [EVT.list.downloadSuccess, EVT.list.skipDownload]
+    const saveEv = [
+      EVT.list.downloadSuccess,
+      EVT.list.skipDownload,
+      EVT.list.downloadPause,
+    ]
     saveEv.forEach((val) => {
       window.addEventListener(val, () => {
         this.needPutStates = true

@@ -13,11 +13,12 @@ import {
   getManagedCrawl,
 } from './ManagedCrawlAutomation'
 
-/** 仅开放编排使用的五个命令；托管抓取停止继续使用 abort API。 */
+/** 仅开放编排使用的原生命令；托管抓取停止继续使用 abort API。 */
 type AutomationCommand =
   | 'crawl.start'
   | 'crawl.stop'
   | 'download.start'
+  | 'download.batch'
   | 'download.pause'
   | 'download.stop'
 /** URL 和单次许可必须来自当前文档的只读准备查询。 */
@@ -26,6 +27,12 @@ type CommandRequest = {
   url: string
   token: string
   operationId?: string
+  batch?: {
+    taskId: number
+    queueIdentity: string
+    completed: number
+    limit: number
+  }
 }
 /** 与托管操作保持一致，只忽略 fragment。 */
 function currentUrl() {
@@ -84,6 +91,7 @@ export async function runAutomationCommand(request: CommandRequest) {
       'crawl.start',
       'crawl.stop',
       'download.start',
+      'download.batch',
       'download.pause',
       'download.stop',
     ].includes(request.command) ||
@@ -177,7 +185,39 @@ export async function runAutomationCommand(request: CommandRequest) {
   if (taskUrl !== currentUrl()) return refused('queue-url-mismatch')
   if (managedCrawlBlocksDownload()) return refused('revoked-crawl')
   const phase = snapshot.status.phase
-  if (request.command === 'download.start') {
+  const starting =
+    request.command === 'download.start' || request.command === 'download.batch'
+  let batchEnd: number | undefined
+  if (request.command === 'download.batch') {
+    const b = request.batch
+    const d = snapshot.status.durable
+    const c = snapshot.status.controller
+    if (!b || !Number.isSafeInteger(b.limit) || b.limit < 1 || b.limit > 5000)
+      return refused('invalid-batch')
+    if (
+      !d ||
+      !Number.isSafeInteger(d.id) ||
+      d.id !== b.taskId ||
+      d.url !== taskUrl ||
+      b.queueIdentity !== snapshot.status.queueIdentity ||
+      d.total !== store.result.length ||
+      d.completed !== b.completed ||
+      d.pending !== d.total - d.completed ||
+      d.pending < 1 ||
+      d.inProgress !== 0 ||
+      c.remainingDownload !== d.pending ||
+      c.taskCount !== 0 ||
+      c.waitingCount !== 0 ||
+      (phase === 'READY' && d.completed !== 0) ||
+      !['READY', 'PAUSED_RESUMABLE'].includes(phase) ||
+      snapshot.status.requiresReload ||
+      getManagedCrawlArm() ||
+      getManagedCrawl()?.state === 'crawling'
+    )
+      return refused('batch-checkpoint-mismatch')
+    batchEnd = Math.min(d.total, d.completed + b.limit)
+  }
+  if (starting) {
     if (!snapshot.downloadReady) return refused('not-ready')
     if (
       states.busy ||
@@ -196,13 +236,11 @@ export async function runAutomationCommand(request: CommandRequest) {
     return refused('not-downloading')
   }
   consumeAutomationCommandToken()
-  if (request.command === 'download.start') bindings.download.start()
+  if (starting) bindings.download.start(batchEnd)
   else if (request.command === 'download.pause') bindings.download.pause()
   else bindings.download.stop()
-  if (request.command === 'download.start' && !states.downloading)
-    return refused('not-started')
-  if (request.command !== 'download.start' && states.downloading)
-    return refused('not-stopped')
+  if (starting && !states.downloading) return refused('not-started')
+  if (!starting && states.downloading) return refused('not-stopped')
   // 暂停/停止发出生命周期事件时，在途文件仍可能完成，回执始终是 pending。
   return {
     apiVersion: 1,

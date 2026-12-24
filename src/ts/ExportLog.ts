@@ -17,6 +17,8 @@ class ExportLog {
     clearRecordEvents.forEach((evt) => {
       window.addEventListener(evt, () => {
         this.record = []
+        this.units = 0
+        this.evicted = 0
       })
     })
 
@@ -49,26 +51,38 @@ class ExportLog {
   }
 
   private record: RecordItem[] = []
+  /** 同时限制记录数和 UTF-16 字符数。 */
+  private units = 0
+  /** 导出时说明省略行数，避免截断日志被误作完整记录。 */
+  private evicted = 0
 
   public push(data: RecordItem) {
-    // 对于持久的日志，直接添加到记录里
-    if (data.key === '') {
-      this.record.push(data)
-    } else {
-      // 对于刷新的日志，如果已经存在相同 key 的记录，则更新它，因为一个 key 只对应一条日志插槽
+    if (data.key) {
       const index = this.record.findIndex((item) => item.key === data.key)
-      if (index === -1) {
-        this.record.push(data)
-      } else {
-        this.record[index] = data
+      if (index !== -1) {
+        const old = this.record.splice(index, 1)[0]
+        this.units -= old.html.length + old.key.length
       }
     }
+    const length = data.html.length + data.key.length
+    if (length > 1024 * 1024) {
+      this.evicted++
+      return
+    }
+    while (this.record.length >= 2000 || this.units + length > 1024 * 1024) {
+      const old = this.record.shift()!
+      this.units -= old.html.length + old.key.length
+      this.evicted++
+    }
+    this.record.push(data)
+    this.units += length
   }
 
   /** 当持久化一条日志时，在记录里找到对应的条目，将其 key 清空。这样之后可以再次添加相同 key 的日志 */
   public unsetKey(key: string) {
     const index = this.record.findIndex((item) => item.key === key)
     if (index !== -1) {
+      this.units -= key.length
       this.record[index].key = ''
     }
   }
@@ -76,7 +90,10 @@ class ExportLog {
   /**导出日志。手动导出时忽略自动导出的筛选设置 */
   private export(force = false) {
     const logs: string[] = []
-    console.log(this.record)
+    if (this.evicted)
+      logs.push(
+        '<p>Older or oversized log entries omitted: ' + this.evicted + '</p>'
+      )
     for (const record of this.record) {
       let html = ''
       if (force || (record.level !== 3 && settings.exportLogNormal)) {

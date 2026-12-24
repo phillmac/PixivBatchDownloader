@@ -23,6 +23,8 @@ import { msgBox } from '../MsgBox'
 import { states } from '../store/States'
 import { Tools } from '../Tools'
 import { downloadStates } from './DownloadStates'
+import { store } from '../store/Store'
+import { assetKey, assetScope, MissingAsset } from './MissingAssets'
 import { downloadInterval } from './DownloadInterval'
 import { downloadDiagnostics } from './DownloadDiagnostics'
 import { NovelMeta, Result } from '../store/StoreType'
@@ -48,13 +50,42 @@ class Download {
       taskBatch: data.taskBatch,
       workType: data.result.type,
     })
+    this.isCurrent = data.isCurrent
     this.beforeDownload(data)
   }
 
   private progressBarIndex: number
   private downloadStatesIndex: number
   /** 当前下载尝试的诊断身份，跨跳过事件和保存消息传递。 */
-  private readonly diagnosticId: string
+  public readonly diagnosticId: string
+  /** 暂停后重开时，旧任务不能再次领取下载槽。 */
+  private readonly isCurrent?: () => boolean
+
+  /** 单文件只累计相同版本的真实 404，超时或 5xx 不作为缺失凭据。 */
+  private missingURL?: string
+  /** 查询失败时照常下载；失败记录不进入成功去重表。 */
+  private async missing(asset: MissingAsset, write = false) {
+    if (!assetKey(asset)) return false
+    let timer: number | undefined
+    try {
+      const reply = await Promise.race([
+        browser.runtime.sendMessage({
+          msg: write ? 'ppbd_record_404' : 'ppbd_check_404',
+          asset,
+        }),
+        new Promise<boolean>((resolve) => {
+          timer = window.setTimeout(() => resolve(false), 3000)
+        }),
+      ])
+      if (write && reply !== true) console.warn('404 record was not confirmed')
+      return reply === true
+    } catch (error) {
+      console.warn('404 cache unavailable', error)
+      return false
+    } finally {
+      window.clearTimeout(timer)
+    }
+  }
 
   private retry = 0 // 重试次数
   /** 全局下载租约丢失后的重启次数，防止多个慢请求无限互相抢占。 */
@@ -67,7 +98,12 @@ class Download {
   private error = false // 在下载过程中是否出现了无法解决的错误
 
   private get cancel() {
-    return this.skip || this.error || !states.downloading
+    return (
+      this.skip ||
+      this.error ||
+      !states.downloading ||
+      this.isCurrent?.() === false
+    )
   }
 
   /** 跳过下载这个文件。可以传入用于提示的文本 */
@@ -79,7 +115,7 @@ class Download {
     if (msg) {
       log.warning('🚫' + msg)
     }
-    if (states.downloading) {
+    if (states.downloading && this.isCurrent?.() !== false) {
       EVT.fire('skipDownload', { ...data, diagnosticId: this.diagnosticId })
     } else {
       // 下载已取消时不派发跳过事件，也不再期待控制器推进此尝试。
@@ -123,8 +159,23 @@ class Download {
       )
     }
 
-    // 检查通过，下载这个文件
-    this.download(arg)
+    // 按实际请求的版本检查，命中时不占用下载间隔，也不生成成功记录。
+    const url = arg.result[settings.imageSize] || arg.result.original
+    if (
+      arg.result.type !== 3 &&
+      (await this.missing({
+        account: assetScope(store.loggedUserID),
+        id: arg.id,
+        url,
+      })) &&
+      url === (arg.result[settings.imageSize] || arg.result.original) &&
+      !this.cancel
+    ) {
+      // 缓存命中可能连续成千上万次，只刷新最近一条，跳过计数单独保留。
+      log.warning('404 (cached) ' + Tools.createWorkLink(arg.id), 'cached404')
+      return this.skipDownload({ id: arg.id, reason: 'cached404' })
+    }
+    if (!this.cancel) await this.download(arg)
   }
 
   /** 准备文件并交给原生保存流程；终止的尝试单独结束诊断。 */
@@ -141,6 +192,7 @@ class Download {
     })
 
     await downloadInterval.wait()
+    if (this.cancel) return
     this.lastRequestTime = Date.now()
 
     if (result.type === 3) {
@@ -381,7 +433,16 @@ class Download {
       progressBar.errorColor(this.progressBarIndex, true)
       this.retry++
 
-      if (this.retry >= Config.retryMax) {
+      const repeated404 = status === 404 && this.missingURL === url
+      if (status === 404) this.missingURL = url
+      if (repeated404 || this.retry >= Config.retryMax) {
+        if (repeated404) {
+          await this.missing(
+            { account: assetScope(store.loggedUserID), id: arg.id, url },
+            true
+          )
+          if (this.cancel) return
+        }
         // 重试达到最大次数
         downloadDiagnostics.enter(this.diagnosticId, 'retry-max', {
           status,

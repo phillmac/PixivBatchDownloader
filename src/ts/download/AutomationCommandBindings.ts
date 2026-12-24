@@ -4,7 +4,7 @@ import { EVT } from '../EVT'
 let crawl: { pageType: number; start: () => Promise<void> } | null = null
 /** 下载控制器只提供三个原生命令及准备状态。 */
 let download: {
-  start: () => void
+  start: (end?: number) => void
   pause: () => void
   stop: () => void
   prepared: () => boolean

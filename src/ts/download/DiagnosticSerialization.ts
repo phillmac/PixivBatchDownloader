@@ -162,12 +162,20 @@ export function diagnosticSample(
   return { items, total, omitted: total - items.length }
 }
 
+/** 两端只追加独立快照。仅记住快照的编码长度，移除事件即可回收。 */
+const eventBytes = new WeakMap<object, number>()
+
 /** 原地收缩最近事件环，同时约束条数与序列化字节。 */
-export function trimDiagnosticEvents<T>(events: T[]) {
+export function trimDiagnosticEvents<T extends object>(events: T[]) {
   let bytes = 2
   let start = events.length
   while (start > 0 && events.length - start < diagnosticLimits.entries) {
-    const size = diagnosticBytes(events[start - 1]) + 1
+    const event = events[start - 1]
+    let size = eventBytes.get(event)
+    if (size === undefined) {
+      size = diagnosticBytes(event) + 1
+      eventBytes.set(event, size)
+    }
     if (bytes + size > diagnosticLimits.collection) break
     bytes += size
     start--

@@ -3814,6 +3814,8 @@ class ExportLog {
         clearRecordEvents.forEach((evt) => {
             window.addEventListener(evt, () => {
                 this.record = [];
+                this.units = 0;
+                this.evicted = 0;
             });
         });
         // 虽然导出日志的时机设置可以选择“抓取完毕”或者“下载完毕”其中之一，但有些任务可能不会触发对应的事件，或者与用户的预期不符。所以在必要时，可以触发此事件来导出日志，它不会判断导出时机的设置。
@@ -3839,33 +3841,44 @@ class ExportLog {
         });
     }
     record = [];
+    /** 同时限制记录数和 UTF-16 字符数。 */
+    units = 0;
+    /** 导出时说明省略行数，避免截断日志被误作完整记录。 */
+    evicted = 0;
     push(data) {
-        // 对于持久的日志，直接添加到记录里
-        if (data.key === '') {
-            this.record.push(data);
-        }
-        else {
-            // 对于刷新的日志，如果已经存在相同 key 的记录，则更新它，因为一个 key 只对应一条日志插槽
+        if (data.key) {
             const index = this.record.findIndex((item) => item.key === data.key);
-            if (index === -1) {
-                this.record.push(data);
-            }
-            else {
-                this.record[index] = data;
+            if (index !== -1) {
+                const old = this.record.splice(index, 1)[0];
+                this.units -= old.html.length + old.key.length;
             }
         }
+        const length = data.html.length + data.key.length;
+        if (length > 1024 * 1024) {
+            this.evicted++;
+            return;
+        }
+        while (this.record.length >= 2000 || this.units + length > 1024 * 1024) {
+            const old = this.record.shift();
+            this.units -= old.html.length + old.key.length;
+            this.evicted++;
+        }
+        this.record.push(data);
+        this.units += length;
     }
     /** 当持久化一条日志时，在记录里找到对应的条目，将其 key 清空。这样之后可以再次添加相同 key 的日志 */
     unsetKey(key) {
         const index = this.record.findIndex((item) => item.key === key);
         if (index !== -1) {
+            this.units -= key.length;
             this.record[index].key = '';
         }
     }
     /**导出日志。手动导出时忽略自动导出的筛选设置 */
     export(force = false) {
         const logs = [];
-        console.log(this.record);
+        if (this.evicted)
+            logs.push('<p>Older or oversized log entries omitted: ' + this.evicted + '</p>');
         for (const record of this.record) {
             let html = '';
             if (force || (record.level !== 3 && _setting_Settings__WEBPACK_IMPORTED_MODULE_5__.settings.exportLogNormal)) {
@@ -6827,8 +6840,9 @@ class Log {
             this.removeAll();
         });
     }
-    /**每个日志区域显示多少条日志 */
-    // 如果日志条数超出最大值，下载器会创建多个日志区域
+    /** 只观察当前区域，防止回调保留历史节点。 */
+    observer;
+    /** 每个区域最多显示的日志条数，包含独立的刷新插槽。 */
     max = 200;
     /**最新的日志区域里的日志条数。刷新的日志不会计入；换行标签也不会计入（虽然连续的换行会产生空行，看起来有一行空白，但这只是某一条日志内部的换行，所以不会增加日志条数） */
     count = 0;
@@ -6850,10 +6864,7 @@ class Log {
     /**储存会刷新的日志所使用的元素（插槽），可以传入 key 来区分多个刷新区域 */
     // 每个刷新区域使用一个 span 元素，里面的文本会变化
     // 通常用于显示进度，例如 0/10, 1/10, 2/10... 10/10
-    // 如果不传入 key，那么所有的刷新内容会共用 default 插槽
-    slots = {
-        default: document.createElement('span'),
-    };
+    slots = new Map();
     /** 指示是否需要把日志滚动到底部 */
     // 当有日志被添加或刷新，则为 true。滚动到底部之后复位到 false
     toBottom = false;
@@ -6898,38 +6909,21 @@ class Log {
     */
     add(str, level, key = '') {
         this.createLogArea();
-        let span = document.createElement('span');
-        if (key) {
-            // 为需要刷新的日志创建插槽
-            if (this.slots[key] === undefined) {
-                this.slots[key] = span;
-            }
-            else {
-                span = this.slots[key];
-            }
-            // 虽然刷新的日志不计入总数，但如果某个日志区域里的第一条日志就是刷新日志，就必须把 count 加 1
-            // 否则会因为 count 为 0 而导致这个日志区域被判断为没有内容，从而不会显示
-            if (this.count === 0) {
-                this.count++;
-            }
-        }
-        else {
+        const span = (key ? this.slots.get(key) : undefined) ?? document.createElement('span');
+        if (key)
+            this.slots.set(key, span);
+        // 只排除本区内重复刷新的行，不能让大量不同的 key 绕过上限。
+        if (span.parentElement !== this.logContent)
             this.count++;
-            // 如果页面上的日志条数达到最大值，则生成一个新的日志区域
-            // 日志数量太多的话会占用很大的内存，同时显示 8000 条日志可能占用接近 1 GB 的内存
-            if (this.count >= this.max) {
-                // 移除 id 属性，也就是 this.activeLogWrapID
-                // 下次输出日志时查找不到这个 id，就会新建一个日志区域
-                this.logWrap.removeAttribute('id');
-                // 滚动到底部。这是该区域里最后一条日志，之后该区域会被解除引用，所以需要立即执行一次
-                this.scrollToBottom(this.logContent);
-            }
-        }
         span.innerHTML = str;
         span.style.color = this.levelColor[level];
         span.appendChild(document.createElement('br'));
         this.logContent.appendChild(span);
         this.toBottom = true; // 需要把日志滚动到底部
+        if (this.count >= this.max) {
+            this.logWrap.removeAttribute('id');
+            this.scrollToBottom(this.logContent);
+        }
         // 把这条日志保存到记录里
         _ExportLog__WEBPACK_IMPORTED_MODULE_6__.exportLog.push({ html: span.outerHTML, level, key });
     }
@@ -6954,7 +6948,7 @@ class Log {
     // 但也不是每个进度完成后都需要调用此方法。如果日志的 key 具有唯一性（例如携带了作品 id），就没有必要调用此方法。只有当 key 不具有唯一性，或者考虑到用户可能会重复抓取同一个作品时（此时即使携带了 id，也依然会重复输出日志），才有必要调用此方法。
     persistentRefresh(key) {
         if (key) {
-            this.slots[key] = document.createElement('span');
+            this.slots.delete(key);
             _ExportLog__WEBPACK_IMPORTED_MODULE_6__.exportLog.unsetKey(key);
         }
     }
@@ -6999,6 +6993,16 @@ class Log {
                 this.logButtons = document.getElementById(this.logButtonsID);
             }
             this.logButtons.insertAdjacentElement('beforebegin', logWrap);
+            // 最多五个 200 行的日志区，删除之前先释放跨区插槽。
+            const wraps = this.logArea.querySelectorAll('.' + this.logWrapFlag);
+            for (let i = 0; i < wraps.length - 5; i++) {
+                for (const [key, slot] of this.slots) {
+                    if (wraps[i].contains(slot))
+                        this.slots.delete(key);
+                }
+                wraps[i].remove();
+            }
+            this.mouseover = false;
             this.logWrap = logWrap;
             this.logContent = logContent;
             // 点击日志区域两侧的空白处，可以隐藏日志区域
@@ -7024,7 +7028,8 @@ class Log {
                 this.show = this.show;
             }
             // 监听新的日志区域的可见性
-            _utils_Utils__WEBPACK_IMPORTED_MODULE_3__.Utils.observeElement(this.logWrap, (value) => {
+            this.observer?.disconnect();
+            this.observer = _utils_Utils__WEBPACK_IMPORTED_MODULE_3__.Utils.observeElement(this.logWrap, (value) => {
                 this.isVisible = value;
             }, _Config__WEBPACK_IMPORTED_MODULE_5__.Config.mobile ? 0 : 1);
         }
@@ -7061,7 +7066,13 @@ class Log {
         }
     }
     removeAll() {
+        this.observer?.disconnect();
+        this.slots.clear();
         document.getElementById(this.logAreaID)?.remove();
+        this.logArea = document.createElement('div');
+        this.logButtons = document.createElement('div');
+        this.logContent = document.createElement('div');
+        this.logWrap = document.createElement('div');
         this.count = 0;
         this.show = false;
         this.isVisible = false;
@@ -24580,6 +24591,7 @@ async function runAutomationCommand(request) {
             'crawl.start',
             'crawl.stop',
             'download.start',
+            'download.batch',
             'download.pause',
             'download.stop',
         ].includes(request.command) ||
@@ -24672,7 +24684,36 @@ async function runAutomationCommand(request) {
     if ((0,_ManagedCrawlAutomation__WEBPACK_IMPORTED_MODULE_5__.managedCrawlBlocksDownload)())
         return refused('revoked-crawl');
     const phase = snapshot.status.phase;
-    if (request.command === 'download.start') {
+    const starting = request.command === 'download.start' || request.command === 'download.batch';
+    let batchEnd;
+    if (request.command === 'download.batch') {
+        const b = request.batch;
+        const d = snapshot.status.durable;
+        const c = snapshot.status.controller;
+        if (!b || !Number.isSafeInteger(b.limit) || b.limit < 1 || b.limit > 5000)
+            return refused('invalid-batch');
+        if (!d ||
+            !Number.isSafeInteger(d.id) ||
+            d.id !== b.taskId ||
+            d.url !== taskUrl ||
+            b.queueIdentity !== snapshot.status.queueIdentity ||
+            d.total !== _store_Store__WEBPACK_IMPORTED_MODULE_2__.store.result.length ||
+            d.completed !== b.completed ||
+            d.pending !== d.total - d.completed ||
+            d.pending < 1 ||
+            d.inProgress !== 0 ||
+            c.remainingDownload !== d.pending ||
+            c.taskCount !== 0 ||
+            c.waitingCount !== 0 ||
+            (phase === 'READY' && d.completed !== 0) ||
+            !['READY', 'PAUSED_RESUMABLE'].includes(phase) ||
+            snapshot.status.requiresReload ||
+            (0,_ManagedCrawlAutomation__WEBPACK_IMPORTED_MODULE_5__.getManagedCrawlArm)() ||
+            (0,_ManagedCrawlAutomation__WEBPACK_IMPORTED_MODULE_5__.getManagedCrawl)()?.state === 'crawling')
+            return refused('batch-checkpoint-mismatch');
+        batchEnd = Math.min(d.total, d.completed + b.limit);
+    }
+    if (starting) {
         if (!snapshot.downloadReady)
             return refused('not-ready');
         if (_store_States__WEBPACK_IMPORTED_MODULE_1__.states.busy ||
@@ -24688,15 +24729,15 @@ async function runAutomationCommand(request) {
         return refused('not-downloading');
     }
     ;(0,_AutomationCommandBindings__WEBPACK_IMPORTED_MODULE_4__.consumeAutomationCommandToken)();
-    if (request.command === 'download.start')
-        bindings.download.start();
+    if (starting)
+        bindings.download.start(batchEnd);
     else if (request.command === 'download.pause')
         bindings.download.pause();
     else
         bindings.download.stop();
-    if (request.command === 'download.start' && !_store_States__WEBPACK_IMPORTED_MODULE_1__.states.downloading)
+    if (starting && !_store_States__WEBPACK_IMPORTED_MODULE_1__.states.downloading)
         return refused('not-started');
-    if (request.command !== 'download.start' && _store_States__WEBPACK_IMPORTED_MODULE_1__.states.downloading)
+    if (!starting && _store_States__WEBPACK_IMPORTED_MODULE_1__.states.downloading)
         return refused('not-stopped');
     // 暂停/停止发出生命周期事件时，在途文件仍可能完成，回执始终是 pending。
     return {
@@ -25223,6 +25264,127 @@ automationGlobal.__PBD_AUTOMATION_ABORT_CRAWL__ = _ManagedCrawlAutomation__WEBPA
 
 /***/ },
 
+/***/ "./src/ts/download/BatchCheckpoint.ts"
+/*!********************************************!*\
+  !*** ./src/ts/download/BatchCheckpoint.ts ***!
+  \********************************************/
+(__unused_webpack_module, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony export */ __webpack_require__.d(__webpack_exports__, {
+/* harmony export */   batchCheckpoint: () => (/* binding */ batchCheckpoint)
+/* harmony export */ });
+/* harmony import */ var _AutomationCommands__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./AutomationCommands */ "./src/ts/download/AutomationCommands.ts");
+/* harmony import */ var _AutomationCommandBindings__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ./AutomationCommandBindings */ "./src/ts/download/AutomationCommandBindings.ts");
+/* harmony import */ var _MissingAssets__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ./MissingAssets */ "./src/ts/download/MissingAssets.ts");
+/* harmony import */ var _DownloadRecord__WEBPACK_IMPORTED_MODULE_3__ = __webpack_require__(/*! ./DownloadRecord */ "./src/ts/download/DownloadRecord.ts");
+/* harmony import */ var _Resume__WEBPACK_IMPORTED_MODULE_4__ = __webpack_require__(/*! ./Resume */ "./src/ts/download/Resume.ts");
+/* harmony import */ var _store_Store__WEBPACK_IMPORTED_MODULE_5__ = __webpack_require__(/*! ../store/Store */ "./src/ts/store/Store.ts");
+/* harmony import */ var _setting_Settings__WEBPACK_IMPORTED_MODULE_6__ = __webpack_require__(/*! ../setting/Settings */ "./src/ts/setting/Settings.ts");
+
+
+
+
+
+
+
+/** 用固定大小分块生成有序文件、账号及版本指纹，避免创建整份结果的 JSON 副本。 */
+async function batchDigest(account) {
+    const hash = async (s) => {
+        const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+        return Array.from(new Uint8Array(bytes), (x) => x.toString(16).padStart(2, '0')).join('');
+    };
+    const rows = _store_Store__WEBPACK_IMPORTED_MODULE_5__.store.result;
+    const parts = [];
+    for (let i = 0; i < rows.length; i += 1000) {
+        parts.push(await hash(JSON.stringify(rows
+            .slice(i, i + 1000)
+            .map((r) => [
+            r.id,
+            r.type,
+            r.original,
+            r[_setting_Settings__WEBPACK_IMPORTED_MODULE_6__.settings.imageSize],
+            r.ext,
+            r.uploadDate,
+        ]))));
+    }
+    return hash(JSON.stringify([
+        account,
+        _setting_Settings__WEBPACK_IMPORTED_MODULE_6__.settings.imageSize,
+        _setting_Settings__WEBPACK_IMPORTED_MODULE_6__.settings.deduplication,
+        _setting_Settings__WEBPACK_IMPORTED_MODULE_6__.settings.DonotCrawlAlreadyDownloadedWorks,
+        _setting_Settings__WEBPACK_IMPORTED_MODULE_6__.settings.downloadUgoiraFirst,
+        parts,
+    ]));
+}
+/** 无写操作；只向隔离上下文提供已提交的、没有活动下载的断点。 */
+async function batchCheckpoint() {
+    const { status: s, ready, downloadReady, token, url, } = await (0,_AutomationCommands__WEBPACK_IMPORTED_MODULE_0__.getAutomationCommands)();
+    const account = (0,_MissingAssets__WEBPACK_IMPORTED_MODULE_2__.assetScope)(_store_Store__WEBPACK_IMPORTED_MODULE_5__.store.loggedUserID);
+    const d = s.durable;
+    const c = s.controller;
+    if (!ready ||
+        !downloadReady ||
+        !d ||
+        !['READY', 'PAUSED_RESUMABLE'].includes(s.phase) ||
+        s.requiresReload ||
+        s.managedArm ||
+        s.managedOperation?.state === 'crawling' ||
+        _setting_Settings__WEBPACK_IMPORTED_MODULE_6__.settings.autoStartDownload ||
+        _setting_Settings__WEBPACK_IMPORTED_MODULE_6__.settings.bmkAfterDL ||
+        !account ||
+        !_DownloadRecord__WEBPACK_IMPORTED_MODULE_3__.downloadRecord.writesSettled ||
+        c.busy ||
+        c.downloading ||
+        c.taskCount !== 0 ||
+        c.waitingCount !== 0 ||
+        d.inProgress !== 0 ||
+        d.pending < 1 ||
+        d.pending !== c.remainingDownload ||
+        d.total !== c.resultLength ||
+        d.url !== url ||
+        d.URLWhenCrawlStart !== url ||
+        d.completed + d.pending !== d.total ||
+        (s.phase === 'READY' && d.completed !== 0))
+        return null;
+    const bits = await _Resume__WEBPACK_IMPORTED_MODULE_4__.resume.committedStates(d.id);
+    if (!bits || bits.length !== d.total)
+        return null;
+    let completed = 0;
+    for (const bit of bits)
+        if (bit === '1')
+            completed++;
+    if (completed !== d.completed)
+        return null;
+    const digest = await batchDigest(account);
+    if (!_DownloadRecord__WEBPACK_IMPORTED_MODULE_3__.downloadRecord.writesSettled ||
+        account !== (0,_MissingAssets__WEBPACK_IMPORTED_MODULE_2__.assetScope)(_store_Store__WEBPACK_IMPORTED_MODULE_5__.store.loggedUserID) ||
+        token !== (0,_AutomationCommandBindings__WEBPACK_IMPORTED_MODULE_1__.getAutomationCommandBindings)().token ||
+        url !== location.href.split('#')[0])
+        return null;
+    return {
+        schema: 1,
+        taskId: d.id,
+        total: d.total,
+        completed: d.completed,
+        queueIdentity: s.queueIdentity,
+        digest,
+        bits,
+        token,
+        url,
+        phase: s.phase,
+        reason: c.pauseReason,
+        batchEnd: c.batchEnd,
+    };
+}
+/** 旧扩展缺少此入口，编排器必须拒绝启动。 */
+const scope = globalThis;
+scope.__PBD_AUTOMATION_BATCH_CHECKPOINT__ = batchCheckpoint;
+
+
+/***/ },
+
 /***/ "./src/ts/download/BookmarkAfterDL.ts"
 /*!********************************************!*\
   !*** ./src/ts/download/BookmarkAfterDL.ts ***!
@@ -25635,12 +25797,19 @@ function diagnosticSample(values, total, byteLimit = diagnosticLimits.collection
     }
     return { items, total, omitted: total - items.length };
 }
+/** 两端只追加独立快照。仅记住快照的编码长度，移除事件即可回收。 */
+const eventBytes = new WeakMap();
 /** 原地收缩最近事件环，同时约束条数与序列化字节。 */
 function trimDiagnosticEvents(events) {
     let bytes = 2;
     let start = events.length;
     while (start > 0 && events.length - start < diagnosticLimits.entries) {
-        const size = diagnosticBytes(events[start - 1]) + 1;
+        const event = events[start - 1];
+        let size = eventBytes.get(event);
+        if (size === undefined) {
+            size = diagnosticBytes(event) + 1;
+            eventBytes.set(event, size);
+        }
         if (bytes + size > diagnosticLimits.collection)
             break;
         bytes += size;
@@ -25684,9 +25853,13 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _store_States__WEBPACK_IMPORTED_MODULE_15__ = __webpack_require__(/*! ../store/States */ "./src/ts/store/States.ts");
 /* harmony import */ var _Tools__WEBPACK_IMPORTED_MODULE_16__ = __webpack_require__(/*! ../Tools */ "./src/ts/Tools.ts");
 /* harmony import */ var _DownloadStates__WEBPACK_IMPORTED_MODULE_17__ = __webpack_require__(/*! ./DownloadStates */ "./src/ts/download/DownloadStates.ts");
-/* harmony import */ var _DownloadInterval__WEBPACK_IMPORTED_MODULE_18__ = __webpack_require__(/*! ./DownloadInterval */ "./src/ts/download/DownloadInterval.ts");
-/* harmony import */ var _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__ = __webpack_require__(/*! ./DownloadDiagnostics */ "./src/ts/download/DownloadDiagnostics.ts");
-/* harmony import */ var _GlobalDownloadLease__WEBPACK_IMPORTED_MODULE_20__ = __webpack_require__(/*! ./GlobalDownloadLease */ "./src/ts/download/GlobalDownloadLease.ts");
+/* harmony import */ var _store_Store__WEBPACK_IMPORTED_MODULE_18__ = __webpack_require__(/*! ../store/Store */ "./src/ts/store/Store.ts");
+/* harmony import */ var _MissingAssets__WEBPACK_IMPORTED_MODULE_19__ = __webpack_require__(/*! ./MissingAssets */ "./src/ts/download/MissingAssets.ts");
+/* harmony import */ var _DownloadInterval__WEBPACK_IMPORTED_MODULE_20__ = __webpack_require__(/*! ./DownloadInterval */ "./src/ts/download/DownloadInterval.ts");
+/* harmony import */ var _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__ = __webpack_require__(/*! ./DownloadDiagnostics */ "./src/ts/download/DownloadDiagnostics.ts");
+/* harmony import */ var _GlobalDownloadLease__WEBPACK_IMPORTED_MODULE_22__ = __webpack_require__(/*! ./GlobalDownloadLease */ "./src/ts/download/GlobalDownloadLease.ts");
+
+
 
 
 
@@ -25713,19 +25886,51 @@ class Download {
     constructor(progressBarIndex, data, downloadStatesIndex) {
         this.progressBarIndex = progressBarIndex;
         this.downloadStatesIndex = downloadStatesIndex;
-        this.diagnosticId = _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.start({
+        this.diagnosticId = _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.start({
             workId: data.id,
             index: data.index,
             progressBarIndex,
             taskBatch: data.taskBatch,
             workType: data.result.type,
         });
+        this.isCurrent = data.isCurrent;
         this.beforeDownload(data);
     }
     progressBarIndex;
     downloadStatesIndex;
     /** 当前下载尝试的诊断身份，跨跳过事件和保存消息传递。 */
     diagnosticId;
+    /** 暂停后重开时，旧任务不能再次领取下载槽。 */
+    isCurrent;
+    /** 单文件只累计相同版本的真实 404，超时或 5xx 不作为缺失凭据。 */
+    missingURL;
+    /** 查询失败时照常下载；失败记录不进入成功去重表。 */
+    async missing(asset, write = false) {
+        if (!(0,_MissingAssets__WEBPACK_IMPORTED_MODULE_19__.assetKey)(asset))
+            return false;
+        let timer;
+        try {
+            const reply = await Promise.race([
+                webextension_polyfill__WEBPACK_IMPORTED_MODULE_0___default().runtime.sendMessage({
+                    msg: write ? 'ppbd_record_404' : 'ppbd_check_404',
+                    asset,
+                }),
+                new Promise((resolve) => {
+                    timer = window.setTimeout(() => resolve(false), 3000);
+                }),
+            ]);
+            if (write && reply !== true)
+                console.warn('404 record was not confirmed');
+            return reply === true;
+        }
+        catch (error) {
+            console.warn('404 cache unavailable', error);
+            return false;
+        }
+        finally {
+            window.clearTimeout(timer);
+        }
+    }
     retry = 0; // 重试次数
     /** 全局下载租约丢失后的重启次数，防止多个慢请求无限互相抢占。 */
     leaseLossRetry = 0;
@@ -25735,30 +25940,33 @@ class Download {
     skip = false; // 这个下载是否应该被跳过。如果这个文件不符合某些过滤条件就应该跳过它
     error = false; // 在下载过程中是否出现了无法解决的错误
     get cancel() {
-        return this.skip || this.error || !_store_States__WEBPACK_IMPORTED_MODULE_15__.states.downloading;
+        return (this.skip ||
+            this.error ||
+            !_store_States__WEBPACK_IMPORTED_MODULE_15__.states.downloading ||
+            this.isCurrent?.() === false);
     }
     /** 跳过下载这个文件。可以传入用于提示的文本 */
     skipDownload(data, msg) {
         this.skip = true;
-        _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'skip-advancement-pending', {
+        _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'skip-advancement-pending', {
             reason: data.reason,
         });
         if (msg) {
             _Log__WEBPACK_IMPORTED_MODULE_2__.log.warning('🚫' + msg);
         }
-        if (_store_States__WEBPACK_IMPORTED_MODULE_15__.states.downloading) {
+        if (_store_States__WEBPACK_IMPORTED_MODULE_15__.states.downloading && this.isCurrent?.() !== false) {
             _EVT__WEBPACK_IMPORTED_MODULE_1__.EVT.fire('skipDownload', { ...data, diagnosticId: this.diagnosticId });
         }
         else {
             // 下载已取消时不派发跳过事件，也不再期待控制器推进此尝试。
-            _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.finish(this.diagnosticId, 'skip-canceled', {
+            _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.finish(this.diagnosticId, 'skip-canceled', {
                 reason: data.reason,
             });
         }
     }
     /** 在下载前检查一些过滤条件，以确认是否应该下载这个文件 */
     async beforeDownload(arg) {
-        _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'preflight');
+        _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'preflight');
         // 检查是否是重复文件
         const duplicate = await _DownloadRecord__WEBPACK_IMPORTED_MODULE_9__.downloadRecord.checkDeduplication(arg.result);
         if (duplicate) {
@@ -25784,8 +25992,22 @@ class Download {
                 reason: 'widthHeight',
             }, _Language__WEBPACK_IMPORTED_MODULE_3__.lang.transl('_不保存图片因为宽高', _Tools__WEBPACK_IMPORTED_MODULE_16__.Tools.createWorkLink(arg.id)));
         }
-        // 检查通过，下载这个文件
-        this.download(arg);
+        // 按实际请求的版本检查，命中时不占用下载间隔，也不生成成功记录。
+        const url = arg.result[_setting_Settings__WEBPACK_IMPORTED_MODULE_10__.settings.imageSize] || arg.result.original;
+        if (arg.result.type !== 3 &&
+            (await this.missing({
+                account: (0,_MissingAssets__WEBPACK_IMPORTED_MODULE_19__.assetScope)(_store_Store__WEBPACK_IMPORTED_MODULE_18__.store.loggedUserID),
+                id: arg.id,
+                url,
+            })) &&
+            url === (arg.result[_setting_Settings__WEBPACK_IMPORTED_MODULE_10__.settings.imageSize] || arg.result.original) &&
+            !this.cancel) {
+            // 缓存命中可能连续成千上万次，只刷新最近一条，跳过计数单独保留。
+            _Log__WEBPACK_IMPORTED_MODULE_2__.log.warning('404 (cached) ' + _Tools__WEBPACK_IMPORTED_MODULE_16__.Tools.createWorkLink(arg.id), 'cached404');
+            return this.skipDownload({ id: arg.id, reason: 'cached404' });
+        }
+        if (!this.cancel)
+            await this.download(arg);
     }
     /** 准备文件并交给原生保存流程；终止的尝试单独结束诊断。 */
     async download(arg) {
@@ -25795,26 +26017,28 @@ class Download {
         // console.log(_fileName)
         // 重置当前下载记录条
         this.setProgressBar(_fileName, 0, 0);
-        _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'prepare-download', {
+        _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'prepare-download', {
             fileName: _fileName,
         });
-        await _DownloadInterval__WEBPACK_IMPORTED_MODULE_18__.downloadInterval.wait();
+        await _DownloadInterval__WEBPACK_IMPORTED_MODULE_20__.downloadInterval.wait();
+        if (this.cancel)
+            return;
         this.lastRequestTime = Date.now();
         if (result.type === 3) {
             // 小说文件单独处理，因为它是动态生成的，生成后就可以直接下载，不需要走下面的 Fetch 请求流程
-            _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'novel-build-start', {
+            _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'novel-build-start', {
                 fileName: _fileName,
             });
             const blob = await this.getNovelFileURL(result.novelMeta, _fileName);
             const blobURL = URL.createObjectURL(blob);
-            _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'novel-blob-ready', {
+            _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'novel-blob-ready', {
                 fileName: _fileName,
                 blobBytes: blob.size,
             });
             // 等待上一个文件下载完成
-            _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'save-order-wait');
+            _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'save-order-wait');
             await this.waitPreviousFileDownload();
-            _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'save-order-ready');
+            _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'save-order-ready');
             // 发送下载任务
             const size = blob.size;
             this.setProgressBar(_fileName, size, size);
@@ -25836,10 +26060,10 @@ class Download {
         // 保存 catch 里的响应状态码
         let status = 0;
         try {
-            _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'fetch-start', {
+            _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'fetch-start', {
                 fileName: _fileName,
             });
-            const lease = await _GlobalDownloadLease__WEBPACK_IMPORTED_MODULE_20__.GlobalDownloadLease.acquire(arg.id, () => this.cancel);
+            const lease = await _GlobalDownloadLease__WEBPACK_IMPORTED_MODULE_22__.GlobalDownloadLease.acquire(arg.id, () => this.cancel);
             if (!lease) {
                 return;
             }
@@ -25859,7 +26083,7 @@ class Download {
                 // 但是 Pixiv 的服务器有问题，偶尔一些文件没有 Content-Length 响应头（之后重试可能又有了），直接设置为 0
                 const contentLength = response.headers.get('Content-Length') || '0';
                 total = parseInt(contentLength, 10);
-                _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'fetch-response', {
+                _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'fetch-response', {
                     status,
                     totalBytes: total,
                 });
@@ -25892,9 +26116,9 @@ class Download {
                     chunks.push(value);
                     loaded += value.length;
                     this.setProgressBar(_fileName, loaded, total);
-                    _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.progress(this.diagnosticId, loaded, total, _fileName);
+                    _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.progress(this.diagnosticId, loaded, total, _fileName);
                 }
-                _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'body-complete', {
+                _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'body-complete', {
                     loadedBytes: loaded,
                     totalBytes: total,
                 });
@@ -25915,12 +26139,12 @@ class Download {
             _ProgressBar__WEBPACK_IMPORTED_MODULE_7__.progressBar.errorColor(this.progressBarIndex, false);
             // 转换动图
             if (result.type === 2) {
-                _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'conversion-start');
+                _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'conversion-start');
                 // 如果不需要转换会返回 null，此时继续使用 file
                 const convertResult = await this.convertUgoira(result, file, _fileName);
                 file = convertResult || file;
                 if (!this.error) {
-                    _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'conversion-complete', {
+                    _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'conversion-complete', {
                         blobBytes: file.size,
                     });
                 }
@@ -25951,9 +26175,9 @@ class Download {
                 }
             }
             // 等待上一个文件下载完成
-            _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'save-order-wait');
+            _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'save-order-wait');
             await this.waitPreviousFileDownload();
-            _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'save-order-ready');
+            _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'save-order-ready');
             // 发送下载任务
             this.sendDownload(file, blobURL, _fileName, arg.id, arg.taskBatch);
             file = null;
@@ -25962,19 +26186,19 @@ class Download {
             if (this.cancel) {
                 return;
             }
-            if (error instanceof _GlobalDownloadLease__WEBPACK_IMPORTED_MODULE_20__.GlobalDownloadLeaseLostError) {
+            if (error instanceof _GlobalDownloadLease__WEBPACK_IMPORTED_MODULE_22__.GlobalDownloadLeaseLostError) {
                 this.leaseLossRetry++;
                 if (this.leaseLossRetry >= _Config__WEBPACK_IMPORTED_MODULE_13__.Config.retryMax) {
                     console.error('Global download lease repeatedly lost:', error);
-                    _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'global-lease-retry-max', {
+                    _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'global-lease-retry-max', {
                         retry: this.leaseLossRetry,
-                        error: _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.errorDetails(error),
+                        error: _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.errorDetails(error),
                     });
                     _ProgressBar__WEBPACK_IMPORTED_MODULE_7__.progressBar.errorColor(this.progressBarIndex, true);
                     this.error = true;
                     _EVT__WEBPACK_IMPORTED_MODULE_1__.EVT.fire('downloadError', arg.id);
                     // 原生错误处理已接管，此尝试不再发送保存消息。
-                    _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.finish(this.diagnosticId, 'global-lease-lost', {
+                    _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.finish(this.diagnosticId, 'global-lease-lost', {
                         retry: this.leaseLossRetry,
                     });
                     return;
@@ -25986,10 +26210,10 @@ class Download {
                 return;
             }
             console.error('Download error:', error);
-            _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'download-error', {
+            _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'download-error', {
                 status,
                 retry: this.retry,
-                error: _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.errorDetails(error),
+                error: _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.errorDetails(error),
             });
             // 网络错误时 fetch 会抛出 TypeError，此时 status 为 0
             // 储存重试的时间戳等信息
@@ -25999,16 +26223,24 @@ class Download {
             this.retryInterval.push(Date.now() - this.lastRequestTime);
             _ProgressBar__WEBPACK_IMPORTED_MODULE_7__.progressBar.errorColor(this.progressBarIndex, true);
             this.retry++;
-            if (this.retry >= _Config__WEBPACK_IMPORTED_MODULE_13__.Config.retryMax) {
+            const repeated404 = status === 404 && this.missingURL === url;
+            if (status === 404)
+                this.missingURL = url;
+            if (repeated404 || this.retry >= _Config__WEBPACK_IMPORTED_MODULE_13__.Config.retryMax) {
+                if (repeated404) {
+                    await this.missing({ account: (0,_MissingAssets__WEBPACK_IMPORTED_MODULE_19__.assetScope)(_store_Store__WEBPACK_IMPORTED_MODULE_18__.store.loggedUserID), id: arg.id, url }, true);
+                    if (this.cancel)
+                        return;
+                }
                 // 重试达到最大次数
-                _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'retry-max', {
+                _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'retry-max', {
                     status,
                     retry: this.retry,
                 });
                 this.afterReTryMax(status, arg.id);
                 // 404/500 走跳过事件，由控制器确认推进；其余分支已终止此尝试。
                 if (status !== 404 && status !== 500) {
-                    _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.finish(this.diagnosticId, 'retry-max', {
+                    _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.finish(this.diagnosticId, 'retry-max', {
                         status,
                         retry: this.retry,
                     });
@@ -26178,17 +26410,17 @@ class Download {
                         (error instanceof _ConvertUgoira_APNGDiagnostics__WEBPACK_IMPORTED_MODULE_6__.APNGConversionError
                             ? error.toLogHTML(_Language__WEBPACK_IMPORTED_MODULE_3__.lang.transl('_APNG失败诊断'))
                             : ''));
-                    _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'conversion-error', {
+                    _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'conversion-error', {
                         artworkId: result.idNum,
                         format,
-                        error: _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.errorDetails(error),
+                        error: _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.errorDetails(error),
                         apngReport: error instanceof _ConvertUgoira_APNGDiagnostics__WEBPACK_IMPORTED_MODULE_6__.APNGConversionError ? error.report : undefined,
                     });
                     this.error = true;
                     // 转换动图出错时，只要出错 1 次就会暂时跳过它，等下载完其他文件再重试它
                     _EVT__WEBPACK_IMPORTED_MODULE_1__.EVT.fire('downloadError', result.id);
                     // 转换异常已被消费，此尝试不会进入原生文件保存流程。
-                    _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.finish(this.diagnosticId, 'conversion-error', {
+                    _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.finish(this.diagnosticId, 'conversion-error', {
                         artworkId: result.idNum,
                         format,
                     });
@@ -26347,7 +26579,7 @@ class Download {
         else {
             // 其他情况，使用 fetch 加载缩略图文件
             try {
-                const download = await (0,_GlobalDownloadLease__WEBPACK_IMPORTED_MODULE_20__.fetchGlobalDownloadBody)(thumbURL, `${result.id}:ugoira-thumbnail`, 'blob', undefined, () => this.cancel);
+                const download = await (0,_GlobalDownloadLease__WEBPACK_IMPORTED_MODULE_22__.fetchGlobalDownloadBody)(thumbURL, `${result.id}:ugoira-thumbnail`, 'blob', undefined, () => this.cancel);
                 if (download === null) {
                     return;
                 }
@@ -26393,7 +26625,7 @@ class Download {
         if (_Config__WEBPACK_IMPORTED_MODULE_13__.Config.sendDataURL) {
             dataURL = await _utils_Utils__WEBPACK_IMPORTED_MODULE_12__.Utils.blobToDataURL(blob);
         }
-        _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'browser-save-prepare', {
+        _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'browser-save-prepare', {
             fileName,
             blobBytes: blob.size,
         });
@@ -26422,9 +26654,9 @@ class Download {
             sendData.blob = undefined;
             sendData.dataURL = undefined;
             sendData.blobURL = '';
-            _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'a-download-message-sent');
-            webextension_polyfill__WEBPACK_IMPORTED_MODULE_0___default().runtime.sendMessage(sendData).then(() => _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'a-download-message-resolved'), (error) => {
-                _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'a-download-message-rejected', { error: _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.errorDetails(error) });
+            _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'a-download-message-sent');
+            webextension_polyfill__WEBPACK_IMPORTED_MODULE_0___default().runtime.sendMessage(sendData).then(() => _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'a-download-message-resolved'), (error) => {
+                _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'a-download-message-rejected', { error: _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.errorDetails(error) });
                 // 消息发送失败时打印错误，避免下载任务卡住却没有提示
                 console.error('发送 save_work_file_a_download 消息失败', error);
             });
@@ -26432,8 +26664,8 @@ class Download {
         }
         // 发送给浏览器下载
         try {
-            _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'browser-save-message-sent');
-            webextension_polyfill__WEBPACK_IMPORTED_MODULE_0___default().runtime.sendMessage(sendData).then(() => _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'browser-save-message-resolved'), (error) => _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.enter(this.diagnosticId, 'browser-save-message-rejected', { error: _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_19__.downloadDiagnostics.errorDetails(error) }));
+            _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'browser-save-message-sent');
+            webextension_polyfill__WEBPACK_IMPORTED_MODULE_0___default().runtime.sendMessage(sendData).then(() => _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'browser-save-message-resolved'), (error) => _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.enter(this.diagnosticId, 'browser-save-message-rejected', { error: _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_21__.downloadDiagnostics.errorDetails(error) }));
             _EVT__WEBPACK_IMPORTED_MODULE_1__.EVT.fire('sendBrowserDownload');
         }
         catch (error) {
@@ -26524,7 +26756,7 @@ class DownloadControl {
         this.createDownloadArea();
         this.bindEvents();
         (0,_AutomationCommandBindings__WEBPACK_IMPORTED_MODULE_0__.registerAutomationDownload)({
-            start: () => this.startDownload(),
+            start: (end) => this.startDownload(end),
             pause: () => this.pauseDownload('automation'),
             stop: () => this.stopDownload(),
             prepared: () => this.automationPrepared,
@@ -26544,6 +26776,9 @@ class DownloadControl {
             ...(0,_DownloadDiagnosticSnapshot__WEBPACK_IMPORTED_MODULE_11__.downloadQueueSnapshot)(_DownloadStates__WEBPACK_IMPORTED_MODULE_13__.downloadStates.states, this.taskList),
         }));
         _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_10__.downloadDiagnostics.setAutomationStateProvider(() => ({
+            batchEnd: this.batchEnd ?? null,
+            taskCount: this.activeCount,
+            waitingCount: _store_Store__WEBPACK_IMPORTED_MODULE_5__.store.waitingIdList.length,
             remainingDownload: _store_Store__WEBPACK_IMPORTED_MODULE_5__.store.remainingDownload,
             resultLength: _store_Store__WEBPACK_IMPORTED_MODULE_5__.store.result.length,
             pause: this.pause,
@@ -26577,6 +26812,10 @@ class DownloadControl {
     thread = 5; // 同时下载的线程数的默认值
     // 这里默认设置为 5，是因为国内一些用户的下载速度比较慢，所以不应该同时下载很多文件。
     // 最大值由 Config.downloadThreadMax 定义
+    /** 当前小批结束时的累计完成数；普通下载没有批次上限。 */
+    batchEnd;
+    /** 轮询只读计数，不枚举任务或状态。 */
+    activeCount = 0;
     taskBatch = 0; // 标记任务批次，每次重新下载时改变它的值，传递给后台使其知道这是一次新的下载
     taskList = {}; // 下载任务列表，使用下载的文件的 id 做 key，保存下载栏编号和它在下载状态列表中的索引
     /** 有文件下载失败时，保存 id */
@@ -26682,6 +26921,15 @@ class DownloadControl {
             }
             // 提示文件名变成了UUID 的情况
             // 注意：有些文件是不会返回消息的，所以它们不会触发这个提示
+            if (msg.msg === 'downloaded' || msg.msg === 'download_err') {
+                const task = this.taskList[msg.data?.id];
+                if (!task ||
+                    (task.diagnosticId && task.diagnosticId !== msg.data.diagnosticId)) {
+                    if (msg.data?.blobURLFront)
+                        URL.revokeObjectURL(msg.data.blobURLFront);
+                    return;
+                }
+            }
             if (msg.data?.uuid) {
                 _Log__WEBPACK_IMPORTED_MODULE_6__.log.log(_Language__WEBPACK_IMPORTED_MODULE_7__.lang.transl('_uuid'), 'filenameUUID');
                 // 显示作品 id 和异常的文件名，方便用户重新下载这些文件
@@ -26883,7 +27131,7 @@ class DownloadControl {
         }
     }
     // 开始下载
-    startDownload() {
+    startDownload(end) {
         if ((0,_ManagedCrawlAutomation__WEBPACK_IMPORTED_MODULE_1__.managedCrawlBlocksDownload)())
             return;
         if (_store_States__WEBPACK_IMPORTED_MODULE_19__.states.busy) {
@@ -26903,6 +27151,7 @@ class DownloadControl {
             _DownloadStates__WEBPACK_IMPORTED_MODULE_13__.downloadStates.init();
         }
         this.reset();
+        this.batchEnd = end;
         this.taskBatch = Date.now(); // 修改本批下载任务的标记
         this.taskList = {}; // 重置下载任务列表
         _MsgBox__WEBPACK_IMPORTED_MODULE_24__.msgBox.resetOnce(this.uuidTip);
@@ -26911,9 +27160,11 @@ class DownloadControl {
         this.automationPrepared = true;
         _EVT__WEBPACK_IMPORTED_MODULE_3__.EVT.fire('downloadStart');
         // 建立并发下载线程
+        const batch = this.taskBatch;
         for (let i = 0; i < this.thread; i++) {
             window.setTimeout(() => {
-                this.createDownload(i);
+                if (batch === this.taskBatch && !this.pause && !this.stop)
+                    this.createDownload(i);
             }, 0);
         }
         _Toast__WEBPACK_IMPORTED_MODULE_21__.toast.show(_Language__WEBPACK_IMPORTED_MODULE_7__.lang.transl('_开始下载'));
@@ -26947,7 +27198,9 @@ class DownloadControl {
             if (_store_States__WEBPACK_IMPORTED_MODULE_19__.states.busy) {
                 this.pause = true;
                 this.pauseReason = reason;
-                _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_10__.downloadDiagnostics.finishAll('download-paused');
+                // 正常批次最后一项仍需在事件返回后记录真实的完成或跳过原因。
+                if (reason !== 'batch-checkpoint')
+                    _DownloadDiagnostics__WEBPACK_IMPORTED_MODULE_10__.downloadDiagnostics.finishAll('download-paused');
                 _Log__WEBPACK_IMPORTED_MODULE_6__.log.warning('⏸️' + _Language__WEBPACK_IMPORTED_MODULE_7__.lang.transl('_下载已暂停'));
                 // 输出空字符串，起到占据一个空行的效果，使得日志看起来更清晰
                 _Log__WEBPACK_IMPORTED_MODULE_6__.log.log('');
@@ -26974,9 +27227,12 @@ class DownloadControl {
         _EVT__WEBPACK_IMPORTED_MODULE_3__.EVT.fire('downloadStop');
     }
     downloadError(id) {
-        this.errorIdList.push(id);
-        // 是否继续下载
         const task = this.taskList[id];
+        if (!task)
+            return;
+        delete this.taskList[id];
+        this.activeCount--;
+        this.errorIdList.push(id);
         const no = task.progressBarIndex;
         if (this.checkContinueDownload()) {
             this.createDownload(no);
@@ -26994,6 +27250,14 @@ class DownloadControl {
         _ProgressBar__WEBPACK_IMPORTED_MODULE_12__.progressBar.setTotalProgress(this.downloaded);
         _store_Store__WEBPACK_IMPORTED_MODULE_5__.store.remainingDownload = _store_Store__WEBPACK_IMPORTED_MODULE_5__.store.result.length - this.downloaded;
         // 所有文件正常下载完毕（跳过下载的文件也算正常下载）
+        // 最后一批仍走正常完成逻辑。中间批次等所有已分配任务结算后才暂停。
+        if (this.batchEnd !== undefined &&
+            this.downloaded === this.batchEnd &&
+            this.downloaded < _store_Store__WEBPACK_IMPORTED_MODULE_5__.store.result.length &&
+            _DownloadStates__WEBPACK_IMPORTED_MODULE_13__.downloadStates.summary().inProgress === 0) {
+            this.pauseDownload('batch-checkpoint');
+            return;
+        }
         if (this.downloaded === _store_Store__WEBPACK_IMPORTED_MODULE_5__.store.result.length) {
             _Log__WEBPACK_IMPORTED_MODULE_6__.log.persistentRefresh('downloadProgress');
             _Log__WEBPACK_IMPORTED_MODULE_6__.log.success('✅' + _Language__WEBPACK_IMPORTED_MODULE_7__.lang.transl('_下载完毕'));
@@ -27037,8 +27301,12 @@ class DownloadControl {
                 browserDownloadId: data.browserDownloadId,
             });
         }
-        await _utils_Utils__WEBPACK_IMPORTED_MODULE_22__.Utils.sleep(3000);
         const task = this.taskList[data.id];
+        await _utils_Utils__WEBPACK_IMPORTED_MODULE_22__.Utils.sleep(3000);
+        if (!task || this.taskList[data.id] !== task || this.pause || this.stop)
+            return false;
+        delete this.taskList[data.id];
+        this.activeCount--;
         // 复位这个任务的状态
         _DownloadStates__WEBPACK_IMPORTED_MODULE_13__.downloadStates.setState(task.index, -1);
         // 建立下载任务，再次下载它
@@ -27052,9 +27320,13 @@ class DownloadControl {
     }
     downloadOrSkipAFile(data) {
         const task = this.taskList[data.id];
+        if (!task || (task.diagnosticId && task.diagnosticId !== data.diagnosticId))
+            return false;
         try {
             // 更改这个任务状态为“已完成”
             _DownloadStates__WEBPACK_IMPORTED_MODULE_13__.downloadStates.setState(task.index, 1);
+            delete this.taskList[data.id];
+            this.activeCount--;
             // 统计已下载数量
             this.setDownloaded();
             // 是否继续下载
@@ -27092,6 +27364,13 @@ class DownloadControl {
     }
     /** 查找并建立下载；返回是否已将任务交给新的 Download 实例。 */
     createDownload(progressBarIndex) {
+        if (this.batchEnd !== undefined) {
+            const counts = _DownloadStates__WEBPACK_IMPORTED_MODULE_13__.downloadStates.summary();
+            if (counts.completed + counts.inProgress >= this.batchEnd) {
+                void this.checkCompleteWithError();
+                return false;
+            }
+        }
         const index = _DownloadStates__WEBPACK_IMPORTED_MODULE_13__.downloadStates.getFirstDownloadItem();
         if (index === undefined) {
             // 当已经没有需要下载的作品时，检查是否带着错误完成了下载
@@ -27101,20 +27380,19 @@ class DownloadControl {
         }
         else {
             const workData = _store_Store__WEBPACK_IMPORTED_MODULE_5__.store.result[index];
+            const task = { index, progressBarIndex };
+            this.taskList[workData.id] = task;
+            this.activeCount++;
             const argument = {
+                isCurrent: () => this.taskList[workData.id] === task,
                 id: workData.id,
                 result: workData,
                 index: index,
                 progressBarIndex: progressBarIndex,
                 taskBatch: this.taskBatch,
             };
-            // 保存任务信息
-            this.taskList[workData.id] = {
-                index,
-                progressBarIndex: progressBarIndex,
-            };
             // 建立下载
-            new _download_Download__WEBPACK_IMPORTED_MODULE_9__.Download(progressBarIndex, argument, index);
+            task.diagnosticId = new _download_Download__WEBPACK_IMPORTED_MODULE_9__.Download(progressBarIndex, argument, index).diagnosticId;
             return true;
         }
     }
@@ -27124,7 +27402,8 @@ class DownloadControl {
             !this.stop &&
             _store_States__WEBPACK_IMPORTED_MODULE_19__.states.downloading &&
             this.errorIdList.length > 0 &&
-            this.downloaded + this.errorIdList.length === _store_Store__WEBPACK_IMPORTED_MODULE_5__.store.result.length) {
+            this.downloaded + this.errorIdList.length ===
+                (this.batchEnd ?? _store_Store__WEBPACK_IMPORTED_MODULE_5__.store.result.length)) {
             // 进入暂停状态，等待一段时间后自动开始下载，重试下载出错的文件
             const taskBatch = this.taskBatch;
             this.pauseDownload('retry-errors');
@@ -27135,11 +27414,14 @@ class DownloadControl {
                 this.pauseReason === 'retry-errors' &&
                 !this.stop &&
                 this.taskBatch === taskBatch) {
-                this.startDownload();
+                this.startDownload(this.batchEnd);
             }
         }
     }
     reset() {
+        this.batchEnd = undefined;
+        this.activeCount = 0;
+        this.taskList = {};
         this.pause = false;
         this.pauseReason = null;
         this.stop = false;
@@ -28373,7 +28655,13 @@ class DownloadRecord {
         'record8',
         'record9',
     ];
-    existedIdList = []; // 检查文件是否重复时，会查询数据库。查询到的数据的 id 会保存到这个列表里。当向数据库添加记录时，可以先查询这个列表，如果已经有过记录就改为 put 而不是 add，因为添加主键重复的数据会报错
+    /** 仅在记录事务提交后允许在批次间重启，写入失败则本页禁止自动重启。 */
+    pendingWrites = 0;
+    writeFailed = false;
+    /** 下载记录是否已经持久化。 */
+    get writesSettled() {
+        return this.pendingWrites === 0 && !this.writeFailed;
+    }
     // 从图片 url 里取出日期字符串的正则表达式
     dateRegExp = /img\/(.*)\//;
     async init() {
@@ -28406,10 +28694,6 @@ class DownloadRecord {
             // 即使文件名在实际下载流程中被修改，也不会影响这里保存的文件名，所以不会影响检测重复文件的功能。
             const result = _store_Store__WEBPACK_IMPORTED_MODULE_3__.store.findResult(successData.id);
             result && this.addRecordFromResult(result);
-        });
-        // 监听清空下载记录的事件
-        window.addEventListener(_EVT__WEBPACK_IMPORTED_MODULE_0__.EVT.list.clearDownloadRecord, () => {
-            this.existedIdList = [];
         });
     }
     // 当要查找或存储一个 id 时，返回它所对应的 storeName
@@ -28454,19 +28738,33 @@ class DownloadRecord {
     }
     /** 传入一个 Result 对象，添加它的下载记录 */
     async addRecordFromResult(result) {
-        const record = this.createRecord(result);
-        this.addRecordFromRecord(record);
-    }
-    /** 传入一个构造好的 Record 对象，添加它的下载记录 */
-    async addRecordFromRecord(record) {
-        const storeName = this.getStoreName(record.id);
-        if (this.existedIdList.includes(record.id)) {
-            this.IDB.put(storeName, record);
+        try {
+            await this.addRecordFromRecord(this.createRecord(result));
         }
-        else {
-            // 先查询有没有这个记录
-            const exists = await this.getRecord(record.id);
-            this.IDB[exists ? 'put' : 'add'](storeName, record);
+        catch (error) {
+            this.writeFailed = true;
+            console.error('Download record write failed', error);
+        }
+    }
+    /** 按主键直接新增或覆盖，避免先查询及永久保留已查过的 ID。 */
+    async addRecordFromRecord(record) {
+        this.pendingWrites++;
+        try {
+            await this.dbReady;
+            const name = this.getStoreName(record.id);
+            await new Promise((resolve, reject) => {
+                const tx = this.IDB.db.transaction(name, 'readwrite');
+                tx.oncomplete = () => resolve();
+                tx.onabort = () => reject(tx.error);
+                tx.objectStore(name).put(record);
+            });
+        }
+        catch (error) {
+            this.writeFailed = true;
+            throw error;
+        }
+        finally {
+            this.pendingWrites--;
         }
     }
     // 在有 10,000 条下载记录时，我下载了 100 个文件进行测试，get 查询的平均耗时为 6.45 ms。
@@ -28475,10 +28773,6 @@ class DownloadRecord {
         await this.dbReady;
         const storeName = this.getStoreName(id);
         const record = (await this.IDB.get(storeName, id));
-        if (record) {
-            this.existedIdList.push(record.id);
-        }
-        // console.log('getRecord', id, record)
         return record;
     }
     /** 检查一个作品是否是重复下载
@@ -28740,6 +29034,8 @@ class DownloadStates {
         this.bindEvents();
     }
     states = [];
+    /** 只扫描尚未分配的后缀；重试较早位置时回退。 */
+    nextPending = 0;
     /** states 中值为 -1 的数量；与其余计数之和始终等于 states.length。 */
     pending = 0;
     /** states 中值为 0 的数量；所有 set/replace/init 操作都必须同步维护。 */
@@ -28757,6 +29053,7 @@ class DownloadStates {
     }
     // 创建新的状态列表
     init() {
+        this.nextPending = 0;
         this.states = new Array(_store_Store__WEBPACK_IMPORTED_MODULE_1__.store.result.length).fill(-1);
         this.pending = this.states.length;
         this.inProgress = 0;
@@ -28778,6 +29075,7 @@ class DownloadStates {
     // 接受传入的状态数据
     // 目前只有在恢复下载的时候使用
     replace(states) {
+        this.nextPending = 0;
         this.states = states;
         this.pending = 0;
         this.inProgress = 0;
@@ -28804,8 +29102,9 @@ class DownloadStates {
     // 获取第一个“未开始下载”标记的索引
     getFirstDownloadItem() {
         const length = this.states.length;
-        for (let i = 0; i < length; i++) {
+        for (let i = this.nextPending; i < length; i++) {
             if (this.states[i] === -1) {
+                this.nextPending = i + 1;
                 this.setState(i, 0);
                 return i;
             }
@@ -28825,6 +29124,8 @@ class DownloadStates {
             this.completed--;
         this.states[index] = value;
         if (value === -1)
+            this.nextPending = Math.min(this.nextPending, index);
+        if (value === -1)
             this.pending++;
         else if (value === 0)
             this.inProgress++;
@@ -28832,6 +29133,7 @@ class DownloadStates {
             this.completed++;
     }
     clear() {
+        this.nextPending = 0;
         this.states = [];
         this.pending = 0;
         this.inProgress = 0;
@@ -31078,6 +31380,132 @@ const mergeNovelFileName = new MergeNovelFileName();
 
 /***/ },
 
+/***/ "./src/ts/download/MissingAssets.ts"
+/*!******************************************!*\
+  !*** ./src/ts/download/MissingAssets.ts ***!
+  \******************************************/
+(__unused_webpack_module, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony export */ __webpack_require__.d(__webpack_exports__, {
+/* harmony export */   assetKey: () => (/* binding */ assetKey),
+/* harmony export */   assetScope: () => (/* binding */ assetScope),
+/* harmony export */   missingAssetRequest: () => (/* binding */ missingAssetRequest),
+/* harmony export */   missingLifetime: () => (/* binding */ missingLifetime)
+/* harmony export */ });
+/** 只有页面明确声明未登录时才允许独立的访客记录，不能把未知账号当作访客。 */
+function assetScope(account) {
+    if (typeof account !== 'string')
+        return '';
+    if (/^[1-9]\d*$/.test(account))
+        return account;
+    if (account !== '' ||
+        typeof document === 'undefined' ||
+        document.location?.hostname !== 'www.pixiv.net')
+        return '';
+    const script = document.head?.querySelector('script#gtag-script')?.textContent;
+    if (!script || script.length > 32768)
+        return '';
+    const login = [...script.matchAll(/"login"\s*:\s*"([^"]*)"/g)];
+    const id = [...script.matchAll(/"user_id"\s*:\s*"([^"]*)"/g)];
+    return login.length === 1 &&
+        login[0][1] === 'no' &&
+        id.length === 1 &&
+        id[0][1] === ''
+        ? 'signed-out'
+        : '';
+}
+/** 只接受精确的 CDN 版本。不能把查询凭据或任意外部 URL 写入数据库。 */
+function assetKey(asset) {
+    if (!asset ||
+        typeof asset.account !== 'string' ||
+        (asset.account !== 'signed-out' && !/^[1-9]\d*$/.test(asset.account)) ||
+        typeof asset.id !== 'string' ||
+        !/^\d+_(?:p\d+|ugoira)$/.test(asset.id) ||
+        typeof asset.url !== 'string' ||
+        asset.url.length > 512 ||
+        !/^https:\/\/i\.pximg\.net\/[\w/-]+\/\d{4}(?:\/\d\d){5}\/[\w-]+\.\w+$/.test(asset.url))
+        return null;
+    const basename = asset.url.slice(asset.url.lastIndexOf('/') + 1);
+    if (!basename.startsWith(asset.id + '.') &&
+        !basename.startsWith(asset.id + '_') &&
+        !(asset.id.endsWith('_ugoira') &&
+            basename.startsWith(asset.id) &&
+            /^\d+x\d+\.zip$/.test(basename.slice(asset.id.length))))
+        return null;
+    return [asset.account, asset.id, asset.url];
+}
+/** 过期后重新探测；查询命中不延期。 */
+const missingLifetime = 30 * 24 * 60 * 60 * 1000;
+/** 扩展后台独享，避免网页写入假失败记录。 */
+let database;
+/** 独立建库，不升级或删除已有下载、断点续传数据。 */
+function openFailures() {
+    if (!database) {
+        database = new Promise((resolve, reject) => {
+            const req = indexedDB.open('PPBDMissingAssets', 1);
+            req.onupgradeneeded = () => req.result.createObjectStore('missing').createIndex('expiry', 'expires');
+            req.onsuccess = () => {
+                const db = req.result;
+                db.onversionchange = () => {
+                    db.close();
+                    database = undefined;
+                };
+                db.onclose = () => {
+                    database = undefined;
+                };
+                resolve(db);
+            };
+            req.onerror = () => reject(req.error);
+            req.onblocked = () => reject(new Error('Missing asset cache blocked'));
+        }).catch((err) => {
+            database = undefined;
+            throw err;
+        });
+    }
+    return database;
+}
+/** 写入等到事务提交。每次写入仅增量淘汰少量过期记录。 */
+async function missingAssetRequest(asset, write) {
+    const key = assetKey(asset);
+    if (!key)
+        return false;
+    const db = await openFailures();
+    const now = Date.now();
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction('missing', write ? 'readwrite' : 'readonly');
+        const store = tx.objectStore('missing');
+        let found = false;
+        tx.onabort = () => reject(tx.error);
+        tx.oncomplete = () => resolve(found);
+        if (!write) {
+            const req = store.get(key);
+            req.onsuccess = () => {
+                const row = req.result;
+                found =
+                    row?.status === 404 &&
+                        row.seen <= now &&
+                        row.expires === row.seen + missingLifetime &&
+                        row.expires > now;
+            };
+            return;
+        }
+        store.put({ status: 404, seen: now, expires: now + missingLifetime }, key);
+        const expired = store
+            .index('expiry')
+            .getAllKeys(IDBKeyRange.upperBound(now), 16);
+        expired.onsuccess = () => {
+            for (const k of expired.result)
+                store.delete(k);
+        };
+        found = true;
+    });
+}
+
+
+/***/ },
+
 /***/ "./src/ts/download/ProgressBar.ts"
 /*!****************************************!*\
   !*** ./src/ts/download/ProgressBar.ts ***!
@@ -31534,6 +31962,28 @@ class Resume {
             ...summary,
         };
     }
+    /** 只在批次边界读取整份状态。事务提交后逐项比对，不能只相信完成数。 */
+    async committedStates(id) {
+        await this.ready;
+        const [meta, saved] = (await this.IDB.getMany([
+            { storeName: this.metaName, key: id },
+            { storeName: this.statesName, key: id },
+        ]));
+        if (!this.currentMeta ||
+            this.currentMeta.id !== id ||
+            this.taskId !== id ||
+            !meta ||
+            meta.id !== id ||
+            meta.url !== this.getURL() ||
+            !saved ||
+            saved.id !== id ||
+            saved.states.length !== _store_Store__WEBPACK_IMPORTED_MODULE_3__.store.result.length ||
+            saved.states.length !== _DownloadStates__WEBPACK_IMPORTED_MODULE_5__.downloadStates.states.length ||
+            saved.states.some((state, index) => (state !== 1 && state !== -1) ||
+                state !== _DownloadStates__WEBPACK_IMPORTED_MODULE_5__.downloadStates.states[index]))
+            return null;
+        return saved.states.map((state) => (state === 1 ? '1' : '0')).join('');
+    }
     // 初始化数据库，获取数据库对象
     async initDB() {
         // 在升级事件里创建表和索引
@@ -31622,7 +32072,11 @@ class Resume {
             });
         }
         // 当有文件下载完成或者跳过下载时，更新下载状态
-        const saveEv = [_EVT__WEBPACK_IMPORTED_MODULE_0__.EVT.list.downloadSuccess, _EVT__WEBPACK_IMPORTED_MODULE_0__.EVT.list.skipDownload];
+        const saveEv = [
+            _EVT__WEBPACK_IMPORTED_MODULE_0__.EVT.list.downloadSuccess,
+            _EVT__WEBPACK_IMPORTED_MODULE_0__.EVT.list.skipDownload,
+            _EVT__WEBPACK_IMPORTED_MODULE_0__.EVT.list.downloadPause,
+        ];
         saveEv.forEach((val) => {
             window.addEventListener(val, () => {
                 this.needPutStates = true;
@@ -32623,6 +33077,8 @@ class ShowDuplicateLog {
     constructor() {
         this.bindEvents();
     }
+    /** 保留总数，最多显示最近的 200 个链接，避免单个日志插槽无限增长。 */
+    total = 0;
     records = [];
     delayReset = false;
     output = _utils_Utils__WEBPACK_IMPORTED_MODULE_4__.Utils.debounce(this.showLog.bind(this), 500);
@@ -32631,6 +33087,9 @@ class ShowDuplicateLog {
             const skipData = ev.detail.data;
             if (skipData.reason === 'duplicate') {
                 const link = _Tools__WEBPACK_IMPORTED_MODULE_2__.Tools.createWorkLink(skipData.id, '', skipData.type === 3 ? 'novel' : 'artwork');
+                this.total++;
+                if (this.records.length >= 200)
+                    this.records.shift();
                 this.records.push(link);
                 this.output();
             }
@@ -32651,6 +33110,8 @@ class ShowDuplicateLog {
                     // 在抓取完成和下载停止时，立即清除保存的记录
                     // 因为此时之前的记录已经完全没用了
                     this.records = [];
+                    this.total = 0;
+                    this.delayReset = false;
                 }
             });
         });
@@ -32659,10 +33120,13 @@ class ShowDuplicateLog {
         if (this.records.length === 0 || document.hidden) {
             return;
         }
-        const msg = `<span style="color:${_Colors__WEBPACK_IMPORTED_MODULE_5__.Colors.textWarning}">${_Language__WEBPACK_IMPORTED_MODULE_1__.lang.transl('_因为不下载重复文件跳过了x个文件', this.records.length.toString())} : </span><br>` + this.records.join(', ');
+        const msg = `<span style="color:${_Colors__WEBPACK_IMPORTED_MODULE_5__.Colors.textWarning}">${_Language__WEBPACK_IMPORTED_MODULE_1__.lang.transl('_因为不下载重复文件跳过了x个文件', this.total.toString())} : </span><br>` +
+            (this.total > this.records.length ? '… ' : '') +
+            this.records.join(', ');
         _Log__WEBPACK_IMPORTED_MODULE_3__.log.log(msg, 'showDuplicateLog');
         if (this.delayReset) {
             this.records = [];
+            this.total = 0;
             this.delayReset = false;
         }
     }
@@ -80105,6 +80569,7 @@ class Utils {
             // 如果为 1, 则需要元素完全可见才会触发
         });
         observer.observe(el);
+        return observer;
     }
     // 在 Firefox 浏览器里，需要把 response.arrayBuffer 通过 new ArrayBuffer 来复制一份，以通过类型检查
     // 因为 Firefox 把 response.arrayBuffer 视为一个非标准的 ArrayBuffer，尽管它在功能上是等价的。
@@ -81902,39 +82367,40 @@ __webpack_require__.r(__webpack_exports__);
 /* harmony import */ var _download_AutomationStatus__WEBPACK_IMPORTED_MODULE_17__ = __webpack_require__(/*! ./download/AutomationStatus */ "./src/ts/download/AutomationStatus.ts");
 /* harmony import */ var _download_AutomationBookmarkInfo__WEBPACK_IMPORTED_MODULE_18__ = __webpack_require__(/*! ./download/AutomationBookmarkInfo */ "./src/ts/download/AutomationBookmarkInfo.ts");
 /* harmony import */ var _download_AutomationCommands__WEBPACK_IMPORTED_MODULE_19__ = __webpack_require__(/*! ./download/AutomationCommands */ "./src/ts/download/AutomationCommands.ts");
-/* harmony import */ var _Tip__WEBPACK_IMPORTED_MODULE_20__ = __webpack_require__(/*! ./Tip */ "./src/ts/Tip.ts");
-/* harmony import */ var _Tip__WEBPACK_IMPORTED_MODULE_20___default = /*#__PURE__*/__webpack_require__.n(_Tip__WEBPACK_IMPORTED_MODULE_20__);
-/* harmony import */ var _PreviewWork__WEBPACK_IMPORTED_MODULE_21__ = __webpack_require__(/*! ./PreviewWork */ "./src/ts/PreviewWork.ts");
-/* harmony import */ var _ShowOriginSizeImage__WEBPACK_IMPORTED_MODULE_22__ = __webpack_require__(/*! ./ShowOriginSizeImage */ "./src/ts/ShowOriginSizeImage.ts");
-/* harmony import */ var _PreviewWorkDetailInfo__WEBPACK_IMPORTED_MODULE_23__ = __webpack_require__(/*! ./PreviewWorkDetailInfo */ "./src/ts/PreviewWorkDetailInfo.ts");
-/* harmony import */ var _ShowLargerThumbnails__WEBPACK_IMPORTED_MODULE_24__ = __webpack_require__(/*! ./ShowLargerThumbnails */ "./src/ts/ShowLargerThumbnails.ts");
-/* harmony import */ var _buttonsOnThumb_ButtonsOnArtworkThumbOnPC__WEBPACK_IMPORTED_MODULE_25__ = __webpack_require__(/*! ./buttonsOnThumb/ButtonsOnArtworkThumbOnPC */ "./src/ts/buttonsOnThumb/ButtonsOnArtworkThumbOnPC.ts");
-/* harmony import */ var _buttonsOnThumb_ButtonsOnNovelThumbOnPC__WEBPACK_IMPORTED_MODULE_26__ = __webpack_require__(/*! ./buttonsOnThumb/ButtonsOnNovelThumbOnPC */ "./src/ts/buttonsOnThumb/ButtonsOnNovelThumbOnPC.ts");
-/* harmony import */ var _buttonsOnThumb_DownloadBtnOnThumbOnMobile__WEBPACK_IMPORTED_MODULE_27__ = __webpack_require__(/*! ./buttonsOnThumb/DownloadBtnOnThumbOnMobile */ "./src/ts/buttonsOnThumb/DownloadBtnOnThumbOnMobile.ts");
-/* harmony import */ var _RemoveBlockedUsersWork__WEBPACK_IMPORTED_MODULE_28__ = __webpack_require__(/*! ./RemoveBlockedUsersWork */ "./src/ts/RemoveBlockedUsersWork.ts");
-/* harmony import */ var _output_OutputPanel__WEBPACK_IMPORTED_MODULE_29__ = __webpack_require__(/*! ./output/OutputPanel */ "./src/ts/output/OutputPanel.ts");
-/* harmony import */ var _output_PreviewFileName__WEBPACK_IMPORTED_MODULE_30__ = __webpack_require__(/*! ./output/PreviewFileName */ "./src/ts/output/PreviewFileName.ts");
-/* harmony import */ var _output_ShowURLs__WEBPACK_IMPORTED_MODULE_31__ = __webpack_require__(/*! ./output/ShowURLs */ "./src/ts/output/ShowURLs.ts");
-/* harmony import */ var _download_ExportResult2CSV__WEBPACK_IMPORTED_MODULE_32__ = __webpack_require__(/*! ./download/ExportResult2CSV */ "./src/ts/download/ExportResult2CSV.ts");
-/* harmony import */ var _download_ExportResult__WEBPACK_IMPORTED_MODULE_33__ = __webpack_require__(/*! ./download/ExportResult */ "./src/ts/download/ExportResult.ts");
-/* harmony import */ var _download_ImportResult__WEBPACK_IMPORTED_MODULE_34__ = __webpack_require__(/*! ./download/ImportResult */ "./src/ts/download/ImportResult.ts");
-/* harmony import */ var _download_ExportLST__WEBPACK_IMPORTED_MODULE_35__ = __webpack_require__(/*! ./download/ExportLST */ "./src/ts/download/ExportLST.ts");
-/* harmony import */ var _download_SaveWorkMeta__WEBPACK_IMPORTED_MODULE_36__ = __webpack_require__(/*! ./download/SaveWorkMeta */ "./src/ts/download/SaveWorkMeta.ts");
-/* harmony import */ var _download_SaveWorkDescription__WEBPACK_IMPORTED_MODULE_37__ = __webpack_require__(/*! ./download/SaveWorkDescription */ "./src/ts/download/SaveWorkDescription.ts");
-/* harmony import */ var _download_showStatusOnTitle__WEBPACK_IMPORTED_MODULE_38__ = __webpack_require__(/*! ./download/showStatusOnTitle */ "./src/ts/download/showStatusOnTitle.ts");
-/* harmony import */ var _download_ShowTotalResultOnTitle__WEBPACK_IMPORTED_MODULE_39__ = __webpack_require__(/*! ./download/ShowTotalResultOnTitle */ "./src/ts/download/ShowTotalResultOnTitle.ts");
-/* harmony import */ var _download_ShowRemainingDownloadOnTitle__WEBPACK_IMPORTED_MODULE_40__ = __webpack_require__(/*! ./download/ShowRemainingDownloadOnTitle */ "./src/ts/download/ShowRemainingDownloadOnTitle.ts");
-/* harmony import */ var _download_DownloadOnClickLike__WEBPACK_IMPORTED_MODULE_41__ = __webpack_require__(/*! ./download/DownloadOnClickLike */ "./src/ts/download/DownloadOnClickLike.ts");
-/* harmony import */ var _HighlightFollowingUsers__WEBPACK_IMPORTED_MODULE_42__ = __webpack_require__(/*! ./HighlightFollowingUsers */ "./src/ts/HighlightFollowingUsers.ts");
-/* harmony import */ var _ShowBorderOnDownloadedWorks__WEBPACK_IMPORTED_MODULE_43__ = __webpack_require__(/*! ./ShowBorderOnDownloadedWorks */ "./src/ts/ShowBorderOnDownloadedWorks.ts");
-/* harmony import */ var _setting_QuicklyBlockUsers__WEBPACK_IMPORTED_MODULE_44__ = __webpack_require__(/*! ./setting/QuicklyBlockUsers */ "./src/ts/setting/QuicklyBlockUsers.ts");
-/* harmony import */ var _ImageToGray__WEBPACK_IMPORTED_MODULE_45__ = __webpack_require__(/*! ./ImageToGray */ "./src/ts/ImageToGray.ts");
-/* harmony import */ var _ShowWhatIsNew__WEBPACK_IMPORTED_MODULE_46__ = __webpack_require__(/*! ./ShowWhatIsNew */ "./src/ts/ShowWhatIsNew.ts");
-/* harmony import */ var _CheckUnsupportBrowser__WEBPACK_IMPORTED_MODULE_47__ = __webpack_require__(/*! ./CheckUnsupportBrowser */ "./src/ts/CheckUnsupportBrowser.ts");
-/* harmony import */ var _ShowNotification__WEBPACK_IMPORTED_MODULE_48__ = __webpack_require__(/*! ./ShowNotification */ "./src/ts/ShowNotification.ts");
-/* harmony import */ var _RequestSponsorship__WEBPACK_IMPORTED_MODULE_49__ = __webpack_require__(/*! ./RequestSponsorship */ "./src/ts/RequestSponsorship.ts");
-/* harmony import */ var _HotkeyListener__WEBPACK_IMPORTED_MODULE_50__ = __webpack_require__(/*! ./HotkeyListener */ "./src/ts/HotkeyListener.ts");
-/* harmony import */ var _setting_HotkeyEditor__WEBPACK_IMPORTED_MODULE_51__ = __webpack_require__(/*! ./setting/HotkeyEditor */ "./src/ts/setting/HotkeyEditor.ts");
+/* harmony import */ var _download_BatchCheckpoint__WEBPACK_IMPORTED_MODULE_20__ = __webpack_require__(/*! ./download/BatchCheckpoint */ "./src/ts/download/BatchCheckpoint.ts");
+/* harmony import */ var _Tip__WEBPACK_IMPORTED_MODULE_21__ = __webpack_require__(/*! ./Tip */ "./src/ts/Tip.ts");
+/* harmony import */ var _Tip__WEBPACK_IMPORTED_MODULE_21___default = /*#__PURE__*/__webpack_require__.n(_Tip__WEBPACK_IMPORTED_MODULE_21__);
+/* harmony import */ var _PreviewWork__WEBPACK_IMPORTED_MODULE_22__ = __webpack_require__(/*! ./PreviewWork */ "./src/ts/PreviewWork.ts");
+/* harmony import */ var _ShowOriginSizeImage__WEBPACK_IMPORTED_MODULE_23__ = __webpack_require__(/*! ./ShowOriginSizeImage */ "./src/ts/ShowOriginSizeImage.ts");
+/* harmony import */ var _PreviewWorkDetailInfo__WEBPACK_IMPORTED_MODULE_24__ = __webpack_require__(/*! ./PreviewWorkDetailInfo */ "./src/ts/PreviewWorkDetailInfo.ts");
+/* harmony import */ var _ShowLargerThumbnails__WEBPACK_IMPORTED_MODULE_25__ = __webpack_require__(/*! ./ShowLargerThumbnails */ "./src/ts/ShowLargerThumbnails.ts");
+/* harmony import */ var _buttonsOnThumb_ButtonsOnArtworkThumbOnPC__WEBPACK_IMPORTED_MODULE_26__ = __webpack_require__(/*! ./buttonsOnThumb/ButtonsOnArtworkThumbOnPC */ "./src/ts/buttonsOnThumb/ButtonsOnArtworkThumbOnPC.ts");
+/* harmony import */ var _buttonsOnThumb_ButtonsOnNovelThumbOnPC__WEBPACK_IMPORTED_MODULE_27__ = __webpack_require__(/*! ./buttonsOnThumb/ButtonsOnNovelThumbOnPC */ "./src/ts/buttonsOnThumb/ButtonsOnNovelThumbOnPC.ts");
+/* harmony import */ var _buttonsOnThumb_DownloadBtnOnThumbOnMobile__WEBPACK_IMPORTED_MODULE_28__ = __webpack_require__(/*! ./buttonsOnThumb/DownloadBtnOnThumbOnMobile */ "./src/ts/buttonsOnThumb/DownloadBtnOnThumbOnMobile.ts");
+/* harmony import */ var _RemoveBlockedUsersWork__WEBPACK_IMPORTED_MODULE_29__ = __webpack_require__(/*! ./RemoveBlockedUsersWork */ "./src/ts/RemoveBlockedUsersWork.ts");
+/* harmony import */ var _output_OutputPanel__WEBPACK_IMPORTED_MODULE_30__ = __webpack_require__(/*! ./output/OutputPanel */ "./src/ts/output/OutputPanel.ts");
+/* harmony import */ var _output_PreviewFileName__WEBPACK_IMPORTED_MODULE_31__ = __webpack_require__(/*! ./output/PreviewFileName */ "./src/ts/output/PreviewFileName.ts");
+/* harmony import */ var _output_ShowURLs__WEBPACK_IMPORTED_MODULE_32__ = __webpack_require__(/*! ./output/ShowURLs */ "./src/ts/output/ShowURLs.ts");
+/* harmony import */ var _download_ExportResult2CSV__WEBPACK_IMPORTED_MODULE_33__ = __webpack_require__(/*! ./download/ExportResult2CSV */ "./src/ts/download/ExportResult2CSV.ts");
+/* harmony import */ var _download_ExportResult__WEBPACK_IMPORTED_MODULE_34__ = __webpack_require__(/*! ./download/ExportResult */ "./src/ts/download/ExportResult.ts");
+/* harmony import */ var _download_ImportResult__WEBPACK_IMPORTED_MODULE_35__ = __webpack_require__(/*! ./download/ImportResult */ "./src/ts/download/ImportResult.ts");
+/* harmony import */ var _download_ExportLST__WEBPACK_IMPORTED_MODULE_36__ = __webpack_require__(/*! ./download/ExportLST */ "./src/ts/download/ExportLST.ts");
+/* harmony import */ var _download_SaveWorkMeta__WEBPACK_IMPORTED_MODULE_37__ = __webpack_require__(/*! ./download/SaveWorkMeta */ "./src/ts/download/SaveWorkMeta.ts");
+/* harmony import */ var _download_SaveWorkDescription__WEBPACK_IMPORTED_MODULE_38__ = __webpack_require__(/*! ./download/SaveWorkDescription */ "./src/ts/download/SaveWorkDescription.ts");
+/* harmony import */ var _download_showStatusOnTitle__WEBPACK_IMPORTED_MODULE_39__ = __webpack_require__(/*! ./download/showStatusOnTitle */ "./src/ts/download/showStatusOnTitle.ts");
+/* harmony import */ var _download_ShowTotalResultOnTitle__WEBPACK_IMPORTED_MODULE_40__ = __webpack_require__(/*! ./download/ShowTotalResultOnTitle */ "./src/ts/download/ShowTotalResultOnTitle.ts");
+/* harmony import */ var _download_ShowRemainingDownloadOnTitle__WEBPACK_IMPORTED_MODULE_41__ = __webpack_require__(/*! ./download/ShowRemainingDownloadOnTitle */ "./src/ts/download/ShowRemainingDownloadOnTitle.ts");
+/* harmony import */ var _download_DownloadOnClickLike__WEBPACK_IMPORTED_MODULE_42__ = __webpack_require__(/*! ./download/DownloadOnClickLike */ "./src/ts/download/DownloadOnClickLike.ts");
+/* harmony import */ var _HighlightFollowingUsers__WEBPACK_IMPORTED_MODULE_43__ = __webpack_require__(/*! ./HighlightFollowingUsers */ "./src/ts/HighlightFollowingUsers.ts");
+/* harmony import */ var _ShowBorderOnDownloadedWorks__WEBPACK_IMPORTED_MODULE_44__ = __webpack_require__(/*! ./ShowBorderOnDownloadedWorks */ "./src/ts/ShowBorderOnDownloadedWorks.ts");
+/* harmony import */ var _setting_QuicklyBlockUsers__WEBPACK_IMPORTED_MODULE_45__ = __webpack_require__(/*! ./setting/QuicklyBlockUsers */ "./src/ts/setting/QuicklyBlockUsers.ts");
+/* harmony import */ var _ImageToGray__WEBPACK_IMPORTED_MODULE_46__ = __webpack_require__(/*! ./ImageToGray */ "./src/ts/ImageToGray.ts");
+/* harmony import */ var _ShowWhatIsNew__WEBPACK_IMPORTED_MODULE_47__ = __webpack_require__(/*! ./ShowWhatIsNew */ "./src/ts/ShowWhatIsNew.ts");
+/* harmony import */ var _CheckUnsupportBrowser__WEBPACK_IMPORTED_MODULE_48__ = __webpack_require__(/*! ./CheckUnsupportBrowser */ "./src/ts/CheckUnsupportBrowser.ts");
+/* harmony import */ var _ShowNotification__WEBPACK_IMPORTED_MODULE_49__ = __webpack_require__(/*! ./ShowNotification */ "./src/ts/ShowNotification.ts");
+/* harmony import */ var _RequestSponsorship__WEBPACK_IMPORTED_MODULE_50__ = __webpack_require__(/*! ./RequestSponsorship */ "./src/ts/RequestSponsorship.ts");
+/* harmony import */ var _HotkeyListener__WEBPACK_IMPORTED_MODULE_51__ = __webpack_require__(/*! ./HotkeyListener */ "./src/ts/HotkeyListener.ts");
+/* harmony import */ var _setting_HotkeyEditor__WEBPACK_IMPORTED_MODULE_52__ = __webpack_require__(/*! ./setting/HotkeyEditor */ "./src/ts/setting/HotkeyEditor.ts");
 
 /*
  * project: Powerful Pixiv Downloader
@@ -81945,6 +82411,7 @@ __webpack_require__.r(__webpack_exports__);
  * Wiki:    https://xuejianxianzun.github.io/PBDWiki
  * Website: https://pixiv.download/
  */
+
 
 
 

@@ -501,12 +501,19 @@ function diagnosticSample(values, total, byteLimit = diagnosticLimits.collection
     }
     return { items, total, omitted: total - items.length };
 }
+/** 两端只追加独立快照。仅记住快照的编码长度，移除事件即可回收。 */
+const eventBytes = new WeakMap();
 /** 原地收缩最近事件环，同时约束条数与序列化字节。 */
 function trimDiagnosticEvents(events) {
     let bytes = 2;
     let start = events.length;
     while (start > 0 && events.length - start < diagnosticLimits.entries) {
-        const size = diagnosticBytes(events[start - 1]) + 1;
+        const event = events[start - 1];
+        let size = eventBytes.get(event);
+        if (size === undefined) {
+            size = diagnosticBytes(event) + 1;
+            eventBytes.set(event, size);
+        }
         if (bytes + size > diagnosticLimits.collection)
             break;
         bytes += size;
@@ -515,6 +522,132 @@ function trimDiagnosticEvents(events) {
     if (start)
         events.splice(0, start);
     return start;
+}
+
+
+/***/ },
+
+/***/ "./src/ts/download/MissingAssets.ts"
+/*!******************************************!*\
+  !*** ./src/ts/download/MissingAssets.ts ***!
+  \******************************************/
+(__unused_webpack_module, __webpack_exports__, __webpack_require__) {
+
+"use strict";
+__webpack_require__.r(__webpack_exports__);
+/* harmony export */ __webpack_require__.d(__webpack_exports__, {
+/* harmony export */   assetKey: () => (/* binding */ assetKey),
+/* harmony export */   assetScope: () => (/* binding */ assetScope),
+/* harmony export */   missingAssetRequest: () => (/* binding */ missingAssetRequest),
+/* harmony export */   missingLifetime: () => (/* binding */ missingLifetime)
+/* harmony export */ });
+/** 只有页面明确声明未登录时才允许独立的访客记录，不能把未知账号当作访客。 */
+function assetScope(account) {
+    if (typeof account !== 'string')
+        return '';
+    if (/^[1-9]\d*$/.test(account))
+        return account;
+    if (account !== '' ||
+        typeof document === 'undefined' ||
+        document.location?.hostname !== 'www.pixiv.net')
+        return '';
+    const script = document.head?.querySelector('script#gtag-script')?.textContent;
+    if (!script || script.length > 32768)
+        return '';
+    const login = [...script.matchAll(/"login"\s*:\s*"([^"]*)"/g)];
+    const id = [...script.matchAll(/"user_id"\s*:\s*"([^"]*)"/g)];
+    return login.length === 1 &&
+        login[0][1] === 'no' &&
+        id.length === 1 &&
+        id[0][1] === ''
+        ? 'signed-out'
+        : '';
+}
+/** 只接受精确的 CDN 版本。不能把查询凭据或任意外部 URL 写入数据库。 */
+function assetKey(asset) {
+    if (!asset ||
+        typeof asset.account !== 'string' ||
+        (asset.account !== 'signed-out' && !/^[1-9]\d*$/.test(asset.account)) ||
+        typeof asset.id !== 'string' ||
+        !/^\d+_(?:p\d+|ugoira)$/.test(asset.id) ||
+        typeof asset.url !== 'string' ||
+        asset.url.length > 512 ||
+        !/^https:\/\/i\.pximg\.net\/[\w/-]+\/\d{4}(?:\/\d\d){5}\/[\w-]+\.\w+$/.test(asset.url))
+        return null;
+    const basename = asset.url.slice(asset.url.lastIndexOf('/') + 1);
+    if (!basename.startsWith(asset.id + '.') &&
+        !basename.startsWith(asset.id + '_') &&
+        !(asset.id.endsWith('_ugoira') &&
+            basename.startsWith(asset.id) &&
+            /^\d+x\d+\.zip$/.test(basename.slice(asset.id.length))))
+        return null;
+    return [asset.account, asset.id, asset.url];
+}
+/** 过期后重新探测；查询命中不延期。 */
+const missingLifetime = 30 * 24 * 60 * 60 * 1000;
+/** 扩展后台独享，避免网页写入假失败记录。 */
+let database;
+/** 独立建库，不升级或删除已有下载、断点续传数据。 */
+function openFailures() {
+    if (!database) {
+        database = new Promise((resolve, reject) => {
+            const req = indexedDB.open('PPBDMissingAssets', 1);
+            req.onupgradeneeded = () => req.result.createObjectStore('missing').createIndex('expiry', 'expires');
+            req.onsuccess = () => {
+                const db = req.result;
+                db.onversionchange = () => {
+                    db.close();
+                    database = undefined;
+                };
+                db.onclose = () => {
+                    database = undefined;
+                };
+                resolve(db);
+            };
+            req.onerror = () => reject(req.error);
+            req.onblocked = () => reject(new Error('Missing asset cache blocked'));
+        }).catch((err) => {
+            database = undefined;
+            throw err;
+        });
+    }
+    return database;
+}
+/** 写入等到事务提交。每次写入仅增量淘汰少量过期记录。 */
+async function missingAssetRequest(asset, write) {
+    const key = assetKey(asset);
+    if (!key)
+        return false;
+    const db = await openFailures();
+    const now = Date.now();
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction('missing', write ? 'readwrite' : 'readonly');
+        const store = tx.objectStore('missing');
+        let found = false;
+        tx.onabort = () => reject(tx.error);
+        tx.oncomplete = () => resolve(found);
+        if (!write) {
+            const req = store.get(key);
+            req.onsuccess = () => {
+                const row = req.result;
+                found =
+                    row?.status === 404 &&
+                        row.seen <= now &&
+                        row.expires === row.seen + missingLifetime &&
+                        row.expires > now;
+            };
+            return;
+        }
+        store.put({ status: 404, seen: now, expires: now + missingLifetime }, key);
+        const expired = store
+            .index('expiry')
+            .getAllKeys(IDBKeyRange.upperBound(now), 16);
+        expired.onsuccess = () => {
+            for (const k of expired.result)
+                store.delete(k);
+        };
+        found = true;
+    });
 }
 
 
@@ -2751,15 +2884,17 @@ let __webpack_exports__ = {};
   !*** ./src/ts/serviceWorker/background.ts ***!
   \********************************************/
 __webpack_require__.r(__webpack_exports__);
-/* harmony import */ var _SettingPersistence__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ./SettingPersistence */ "./src/ts/serviceWorker/SettingPersistence.ts");
-/* harmony import */ var _CrawlRateCoordinator__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ./CrawlRateCoordinator */ "./src/ts/serviceWorker/CrawlRateCoordinator.ts");
-/* harmony import */ var _ManageFollowing__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ./ManageFollowing */ "./src/ts/serviceWorker/ManageFollowing.ts");
-/* harmony import */ var _CheckDownloadCount__WEBPACK_IMPORTED_MODULE_3__ = __webpack_require__(/*! ./CheckDownloadCount */ "./src/ts/serviceWorker/CheckDownloadCount.ts");
-/* harmony import */ var webextension_polyfill__WEBPACK_IMPORTED_MODULE_4__ = __webpack_require__(/*! webextension-polyfill */ "../../PixivBatchDownloader/node_modules/webextension-polyfill/dist/browser-polyfill.js");
-/* harmony import */ var webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default = /*#__PURE__*/__webpack_require__.n(webextension_polyfill__WEBPACK_IMPORTED_MODULE_4__);
-/* harmony import */ var _Config__WEBPACK_IMPORTED_MODULE_5__ = __webpack_require__(/*! ../Config */ "./src/ts/Config.ts");
-/* harmony import */ var _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_6__ = __webpack_require__(/*! ./DownloadWorkerDiagnostics */ "./src/ts/serviceWorker/DownloadWorkerDiagnostics.ts");
-/* harmony import */ var _download_DiagnosticSerialization__WEBPACK_IMPORTED_MODULE_7__ = __webpack_require__(/*! ../download/DiagnosticSerialization */ "./src/ts/download/DiagnosticSerialization.ts");
+/* harmony import */ var _download_MissingAssets__WEBPACK_IMPORTED_MODULE_0__ = __webpack_require__(/*! ../download/MissingAssets */ "./src/ts/download/MissingAssets.ts");
+/* harmony import */ var _SettingPersistence__WEBPACK_IMPORTED_MODULE_1__ = __webpack_require__(/*! ./SettingPersistence */ "./src/ts/serviceWorker/SettingPersistence.ts");
+/* harmony import */ var _CrawlRateCoordinator__WEBPACK_IMPORTED_MODULE_2__ = __webpack_require__(/*! ./CrawlRateCoordinator */ "./src/ts/serviceWorker/CrawlRateCoordinator.ts");
+/* harmony import */ var _ManageFollowing__WEBPACK_IMPORTED_MODULE_3__ = __webpack_require__(/*! ./ManageFollowing */ "./src/ts/serviceWorker/ManageFollowing.ts");
+/* harmony import */ var _CheckDownloadCount__WEBPACK_IMPORTED_MODULE_4__ = __webpack_require__(/*! ./CheckDownloadCount */ "./src/ts/serviceWorker/CheckDownloadCount.ts");
+/* harmony import */ var webextension_polyfill__WEBPACK_IMPORTED_MODULE_5__ = __webpack_require__(/*! webextension-polyfill */ "../../PixivBatchDownloader/node_modules/webextension-polyfill/dist/browser-polyfill.js");
+/* harmony import */ var webextension_polyfill__WEBPACK_IMPORTED_MODULE_5___default = /*#__PURE__*/__webpack_require__.n(webextension_polyfill__WEBPACK_IMPORTED_MODULE_5__);
+/* harmony import */ var _Config__WEBPACK_IMPORTED_MODULE_6__ = __webpack_require__(/*! ../Config */ "./src/ts/Config.ts");
+/* harmony import */ var _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_7__ = __webpack_require__(/*! ./DownloadWorkerDiagnostics */ "./src/ts/serviceWorker/DownloadWorkerDiagnostics.ts");
+/* harmony import */ var _download_DiagnosticSerialization__WEBPACK_IMPORTED_MODULE_8__ = __webpack_require__(/*! ../download/DiagnosticSerialization */ "./src/ts/download/DiagnosticSerialization.ts");
+
 
 
 
@@ -2769,18 +2904,18 @@ __webpack_require__.r(__webpack_exports__);
 
 
 // 当点击扩展图标时，显示/隐藏下载面板
-webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().action.onClicked.addListener(function (tab) {
+webextension_polyfill__WEBPACK_IMPORTED_MODULE_5___default().action.onClicked.addListener(function (tab) {
     // 如果在本程序没有权限的页面上点击扩展图标，url 始终是 undefined，此时不发送消息
     if (!tab.url) {
         return;
     }
-    webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().tabs.sendMessage(tab.id, {
+    webextension_polyfill__WEBPACK_IMPORTED_MODULE_5___default().tabs.sendMessage(tab.id, {
         msg: 'click_icon',
     });
 });
 // 当扩展被安装、被更新、或者浏览器升级时，初始化数据
-webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().runtime.onInstalled.addListener(() => {
-    webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().storage.local.set({ batchNo: {}, idList: {} });
+webextension_polyfill__WEBPACK_IMPORTED_MODULE_5___default().runtime.onInstalled.addListener(() => {
+    webextension_polyfill__WEBPACK_IMPORTED_MODULE_5___default().storage.local.set({ batchNo: {}, idList: {} });
 });
 // 存储每个下载任务的数据，这是因为下载完成的顺序和前台发送的顺序可能不一致，所以需要把数据保存起来以供使用
 const dlData = {};
@@ -2792,18 +2927,18 @@ let idList = {};
 // 如果不进行持久化存储，如果前台任务处于下载途中，后台 SW 被回收了，那么变量也会被清除。之后前台传递过来的可能还是同一批下载里的任务，但是后台却丢失了记录。这可能会导致下载出现重复文件等异常。
 // 实际上，下载时后台 SW 会持续存在很长时间，不会轻易被回收的。持久化存储只是为了以防万一
 async function setData(data) {
-    return webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().storage.local.set(data);
+    return webextension_polyfill__WEBPACK_IMPORTED_MODULE_5___default().storage.local.set(data);
 }
 /** 立即持久化 worker 侧异常，避免 MV3 worker 休眠后丢失证据。 */
 async function persistDownloadWorkerIncident(tabId, reason, details = {}) {
     try {
-        const capturedDetails = (0,_download_DiagnosticSerialization__WEBPACK_IMPORTED_MODULE_7__.diagnosticRecord)(details);
-        const worker = await _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_6__.downloadWorkerDiagnostics.snapshot(tabId, {
+        const capturedDetails = (0,_download_DiagnosticSerialization__WEBPACK_IMPORTED_MODULE_8__.diagnosticRecord)(details);
+        const worker = await _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_7__.downloadWorkerDiagnostics.snapshot(tabId, {
             memoryBatchNo: batchNo[tabId],
             memoryIdListTotal: idList[tabId]?.length || 0,
             memoryIdList: idList[tabId] || [],
         });
-        await _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_6__.downloadWorkerDiagnostics.persist(tabId, {
+        await _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_7__.downloadWorkerDiagnostics.persist(tabId, {
             schemaVersion: 2,
             diagnosticsVersion: 'download-hang-v2-bounded',
             source: 'service-worker',
@@ -2827,16 +2962,16 @@ function deliverDownloadResult(tabId, result, details = {}) {
         resultMessage: result.msg,
         nativeError: result.err,
     };
-    _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_6__.downloadWorkerDiagnostics.enter(tabId, result.data.diagnosticId, 'result-message-pending', evidence);
-    webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().tabs.sendMessage(tabId, result).then(() => {
-        _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_6__.downloadWorkerDiagnostics.finish(tabId, result.data.diagnosticId, 'result-message-resolved', evidence);
+    _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_7__.downloadWorkerDiagnostics.enter(tabId, result.data.diagnosticId, 'result-message-pending', evidence);
+    webextension_polyfill__WEBPACK_IMPORTED_MODULE_5___default().tabs.sendMessage(tabId, result).then(() => {
+        _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_7__.downloadWorkerDiagnostics.finish(tabId, result.data.diagnosticId, 'result-message-resolved', evidence);
     }, (error) => {
         console.error('回发 downloaded 消息失败', error);
         const rejected = { ...evidence, error: String(error) };
-        _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_6__.downloadWorkerDiagnostics.enter(tabId, result.data.diagnosticId, 'result-message-rejected', rejected);
+        _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_7__.downloadWorkerDiagnostics.enter(tabId, result.data.diagnosticId, 'result-message-rejected', rejected);
         // 快照在第一次 await 之前复制活动任务和事件，保留失败交付的证据。
         void persistDownloadWorkerIncident(tabId, 'result-message-rejected', rejected);
-        _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_6__.downloadWorkerDiagnostics.finish(tabId, result.data.diagnosticId, 'result-delivery-failed', rejected);
+        _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_7__.downloadWorkerDiagnostics.finish(tabId, result.data.diagnosticId, 'result-delivery-failed', rejected);
     });
 }
 /** 全局下载租约协议使用的消息名称。 */
@@ -2856,9 +2991,9 @@ let activeGlobalDownloadLease;
 /** 串行化租约读写，避免两个标签页同时修改 session storage。 */
 let globalDownloadLeaseOperationQueue = Promise.resolve();
 /** 当前用于持久化租约的存储区域；旧浏览器没有 session 时退回 local。 */
-let globalDownloadLeaseStorageArea = (webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().storage).session || (webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().storage).local;
+let globalDownloadLeaseStorageArea = (webextension_polyfill__WEBPACK_IMPORTED_MODULE_5___default().storage).session || (webextension_polyfill__WEBPACK_IMPORTED_MODULE_5___default().storage).local;
 /** 标记租约是否已经退回 local storage，避免失败后重复尝试 session。 */
-let globalDownloadLeaseUsesLocalStorage = !(webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().storage).session;
+let globalDownloadLeaseUsesLocalStorage = !(webextension_polyfill__WEBPACK_IMPORTED_MODULE_5___default().storage).session;
 /**
  * 执行一次租约存储操作。session 不可用或运行时拒绝时改用 local；
  * local 中残留的租约仍受 45 秒 TTL 限制，不会永久阻塞下一次浏览器会话。
@@ -2871,7 +3006,7 @@ async function useGlobalDownloadLeaseStorage(operation) {
         if (globalDownloadLeaseUsesLocalStorage)
             throw error;
         globalDownloadLeaseUsesLocalStorage = true;
-        globalDownloadLeaseStorageArea = (webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().storage).local;
+        globalDownloadLeaseStorageArea = (webextension_polyfill__WEBPACK_IMPORTED_MODULE_5___default().storage).local;
         console.warn('storage.session unavailable; using storage.local for lease', error);
         return operation(globalDownloadLeaseStorageArea);
     }
@@ -2996,12 +3131,12 @@ async function clearGlobalDownloadLeaseForTab(tabId) {
         }
     });
 }
-webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().tabs.onRemoved.addListener((tabId) => {
+webextension_polyfill__WEBPACK_IMPORTED_MODULE_5___default().tabs.onRemoved.addListener((tabId) => {
     clearGlobalDownloadLeaseForTab(tabId).catch((error) => {
         console.warn('Failed to clear global download lease for closed tab', error);
     });
 });
-webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().tabs.onUpdated.addListener((tabId, changeInfo) => {
+webextension_polyfill__WEBPACK_IMPORTED_MODULE_5___default().tabs.onUpdated.addListener((tabId, changeInfo) => {
     // 完整导航/刷新和 discarded 都会卸载旧文档，旧 content script 无法保证 finally 能执行。
     if (changeInfo.discarded === true || changeInfo.status === 'loading') {
         clearGlobalDownloadLeaseForTab(tabId).catch((error) => {
@@ -3009,7 +3144,7 @@ webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().tabs.onUpdated.addL
         });
     }
 });
-webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().runtime.onConnect.addListener((port) => {
+webextension_polyfill__WEBPACK_IMPORTED_MODULE_5___default().runtime.onConnect.addListener((port) => {
     if (port.name !== globalDownloadLeasePortName)
         return;
     const tabId = port.sender?.tab?.id;
@@ -3045,11 +3180,22 @@ function isDownloadDiagnosticMessage(msg) {
 function isMsg(msg) {
     return !!msg.msg;
 }
-webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().runtime.onMessage.addListener(async function (msg, sender) {
+webextension_polyfill__WEBPACK_IMPORTED_MODULE_5___default().runtime.onMessage.addListener(async function (msg, sender) {
     const tabId = sender.tab?.id;
-    const settingPatch = (0,_SettingPersistence__WEBPACK_IMPORTED_MODULE_0__.handleSettingPatch)(msg);
+    const settingPatch = (0,_SettingPersistence__WEBPACK_IMPORTED_MODULE_1__.handleSettingPatch)(msg);
     if (settingPatch)
         return settingPatch;
+    if (tabId !== undefined &&
+        msg &&
+        typeof msg === 'object' &&
+        'msg' in msg &&
+        (msg.msg === 'ppbd_check_404' || msg.msg === 'ppbd_record_404') &&
+        'asset' in msg) {
+        return (0,_download_MissingAssets__WEBPACK_IMPORTED_MODULE_0__.missingAssetRequest)(msg.asset, msg.msg === 'ppbd_record_404').catch((error) => {
+            console.warn('404 cache unavailable', error);
+            return false;
+        });
+    }
     if (isDownloadDiagnosticMessage(msg)) {
         if (msg.msg === 'get_download_worker_diagnostics') {
             if (tabId === undefined)
@@ -3057,14 +3203,14 @@ webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().runtime.onMessage.a
             let stored = {};
             let storedReadFailed = false;
             try {
-                stored = await webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().storage.local.get(['batchNo', 'idList']);
+                stored = await webextension_polyfill__WEBPACK_IMPORTED_MODULE_5___default().storage.local.get(['batchNo', 'idList']);
             }
             catch {
                 storedReadFailed = true;
             }
             const storedBatchNo = stored.batchNo;
             const storedIdList = stored.idList;
-            return _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_6__.downloadWorkerDiagnostics.snapshot(tabId, {
+            return _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_7__.downloadWorkerDiagnostics.snapshot(tabId, {
                 memoryBatchNo: batchNo[tabId],
                 storedReadFailed,
                 memoryIdListTotal: idList[tabId]?.length || 0,
@@ -3076,7 +3222,7 @@ webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().runtime.onMessage.a
         }
         if (tabId === undefined)
             return { stored: false, reason: 'no-tab-id' };
-        return _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_6__.downloadWorkerDiagnostics.persist(tabId, msg.report);
+        return _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_7__.downloadWorkerDiagnostics.persist(tabId, msg.report);
     }
     // msg 是 SendToBackEndData 类型，但是 webextension-polyfill 的 msg 是 unknown，
     // 不能直接在上面设置类型为 msg: SendToBackEndData，否则会报错。因此需要使用类型守卫，真麻烦
@@ -3090,14 +3236,14 @@ webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().runtime.onMessage.a
     const conflictAction = msg.conflictAction || 'overwrite';
     // 下载作品的文件
     if (msg.msg === 'save_work_file') {
-        _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_6__.downloadWorkerDiagnostics.enter(tabId, msg.diagnosticId, 'save-request-received', {
+        _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_7__.downloadWorkerDiagnostics.enter(tabId, msg.diagnosticId, 'save-request-received', {
             workId: msg.id,
             fileName: msg.fileName,
         });
         // 当处于初始状态时，或者变量被回收了，就从存储中读取数据储存在变量中
         // 之后每当要使用这两个数据时，从变量读取，而不是从存储中获得。这样就解决了数据不同步的问题，而且性能更高
         if (Object.keys(batchNo).length === 0) {
-            const data = await webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().storage.local.get(['batchNo', 'idList']);
+            const data = await webextension_polyfill__WEBPACK_IMPORTED_MODULE_5___default().storage.local.get(['batchNo', 'idList']);
             batchNo = data.batchNo;
             idList = data.idList;
         }
@@ -3115,8 +3261,8 @@ webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().runtime.onMessage.a
             setData({ idList });
             // 开始下载
             const _url = await getFileURL(msg);
-            _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_6__.downloadWorkerDiagnostics.enter(tabId, msg.diagnosticId, 'browser-download-create-pending', { workId: msg.id, fileName: msg.fileName });
-            webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().downloads
+            _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_7__.downloadWorkerDiagnostics.enter(tabId, msg.diagnosticId, 'browser-download-create-pending', { workId: msg.id, fileName: msg.fileName });
+            webextension_polyfill__WEBPACK_IMPORTED_MODULE_5___default().downloads
                 .download({
                 url: _url,
                 filename: msg.fileName,
@@ -3124,7 +3270,7 @@ webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().runtime.onMessage.a
                 saveAs: false,
             })
                 .then((id) => {
-                _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_6__.downloadWorkerDiagnostics.enter(tabId, msg.diagnosticId, 'browser-download-created', {
+                _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_7__.downloadWorkerDiagnostics.enter(tabId, msg.diagnosticId, 'browser-download-created', {
                     workId: msg.id,
                     fileName: msg.fileName,
                     browserDownloadId: id,
@@ -3141,7 +3287,7 @@ webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().runtime.onMessage.a
                 };
             })
                 .catch((error) => {
-                _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_6__.downloadWorkerDiagnostics.enter(tabId, msg.diagnosticId, 'browser-download-create-rejected', {
+                _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_7__.downloadWorkerDiagnostics.enter(tabId, msg.diagnosticId, 'browser-download-create-rejected', {
                     workId: msg.id,
                     fileName: msg.fileName,
                     error: String(error),
@@ -3151,7 +3297,7 @@ webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().runtime.onMessage.a
             });
         }
         else {
-            _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_6__.downloadWorkerDiagnostics.enter(tabId, msg.diagnosticId, 'save-request-deduplicated', {
+            _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_7__.downloadWorkerDiagnostics.enter(tabId, msg.diagnosticId, 'save-request-deduplicated', {
                 workId: msg.id,
                 fileName: msg.fileName,
                 idListLength: idList[tabId].length,
@@ -3171,7 +3317,7 @@ webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().runtime.onMessage.a
         msg.msg === 'save_novel_embedded_image' ||
         msg.msg === 'save_novel_series_file') {
         const _url = await getFileURL(msg);
-        webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().downloads
+        webextension_polyfill__WEBPACK_IMPORTED_MODULE_5___default().downloads
             .download({
             url: _url,
             filename: msg.fileName,
@@ -3203,7 +3349,7 @@ webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().runtime.onMessage.a
             },
             err: '',
         };
-        _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_6__.downloadWorkerDiagnostics.enter(tabId, msg.diagnosticId, 'a-download-simulated-complete', { workId: msg.id, fileName: msg.fileName });
+        _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_7__.downloadWorkerDiagnostics.enter(tabId, msg.diagnosticId, 'a-download-simulated-complete', { workId: msg.id, fileName: msg.fileName });
         deliverDownloadResult(tabId, data, { fileName: msg.fileName });
     }
     if (msg.msg === 'clearDownloadsTempData') {
@@ -3246,8 +3392,8 @@ const UUIDRegexp = /[0-9a-z]{8}-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{12}
 // 监听下载变化事件
 // 每个下载会触发两次 onChanged 事件
 // Firefox Android 不支持 downloads API（注册监听器时会抛出 "Not implemented" 错误），所以不注册该监听器
-if (!_Config__WEBPACK_IMPORTED_MODULE_5__.Config.downloadsAPIDisabled) {
-    webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().downloads.onChanged.addListener(async function (detail) {
+if (!_Config__WEBPACK_IMPORTED_MODULE_6__.Config.downloadsAPIDisabled) {
+    webextension_polyfill__WEBPACK_IMPORTED_MODULE_5___default().downloads.onChanged.addListener(async function (detail) {
         // 根据 detail.id 取出保存的数据
         const _dlData = dlData[detail.id];
         if (_dlData) {
@@ -3264,7 +3410,7 @@ if (!_Config__WEBPACK_IMPORTED_MODULE_5__.Config.downloadsAPIDisabled) {
             }
             if (detail.state && detail.state.current === 'complete') {
                 msg = 'downloaded';
-                _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_6__.downloadWorkerDiagnostics.enter(_dlData.tabId, _dlData.diagnosticId, 'browser-download-complete', {
+                _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_7__.downloadWorkerDiagnostics.enter(_dlData.tabId, _dlData.diagnosticId, 'browser-download-complete', {
                     browserDownloadId: detail.id,
                     browserSetFilename: _dlData.browserSetFilename,
                 });
@@ -3272,11 +3418,14 @@ if (!_Config__WEBPACK_IMPORTED_MODULE_5__.Config.downloadsAPIDisabled) {
             if (detail.error && detail.error.current) {
                 msg = 'download_err';
                 err = detail.error.current;
-                _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_6__.downloadWorkerDiagnostics.enter(_dlData.tabId, _dlData.diagnosticId, 'browser-download-error', { browserDownloadId: detail.id, error: err });
+                _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_7__.downloadWorkerDiagnostics.enter(_dlData.tabId, _dlData.diagnosticId, 'browser-download-error', { browserDownloadId: detail.id, error: err });
                 // 当保存一个文件出错时，从任务记录列表里删除它，以便前台重试下载
-                const idIndex = idList[_dlData.tabId].findIndex((val) => val === _dlData.id);
-                idList[_dlData.tabId][idIndex] = '';
-                setData({ idList });
+                const list = idList[_dlData.tabId];
+                const idIndex = list?.indexOf(_dlData.id) ?? -1;
+                if (!_dlData.noReply && idIndex >= 0) {
+                    list.splice(idIndex, 1);
+                    setData({ idList });
+                }
             }
             if (msg) {
                 // 返回信息
@@ -3284,7 +3433,7 @@ if (!_Config__WEBPACK_IMPORTED_MODULE_5__.Config.downloadsAPIDisabled) {
                     deliverDownloadResult(_dlData.tabId, { msg, data: _dlData, err });
                 }
                 else {
-                    _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_6__.downloadWorkerDiagnostics.finish(_dlData.tabId, _dlData.diagnosticId, 'result-not-required', {
+                    _DownloadWorkerDiagnostics__WEBPACK_IMPORTED_MODULE_7__.downloadWorkerDiagnostics.finish(_dlData.tabId, _dlData.diagnosticId, 'result-not-required', {
                         browserDownloadId: detail.id,
                         resultMessage: msg,
                         nativeError: err,
@@ -3295,7 +3444,6 @@ if (!_Config__WEBPACK_IMPORTED_MODULE_5__.Config.downloadsAPIDisabled) {
                 revokeBlobURL(_dlData?.blobURLBack);
                 // 删除保存的数据
                 delete dlData[detail.id];
-                dlData[detail.id] = null;
             }
         }
     });
@@ -3305,7 +3453,7 @@ async function clearData() {
     for (const key of Object.keys(idList)) {
         const tabId = parseInt(key);
         try {
-            await webextension_polyfill__WEBPACK_IMPORTED_MODULE_4___default().tabs.get(tabId);
+            await webextension_polyfill__WEBPACK_IMPORTED_MODULE_5___default().tabs.get(tabId);
         }
         catch (error) {
             // 如果建立下载任务的标签页已经不存在，则会触发错误，如：
