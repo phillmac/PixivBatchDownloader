@@ -21,6 +21,8 @@ class DownloadStates {
   }
 
   public states: DLStatesI = []
+  /** 只扫描尚未分配的后缀；重试较早位置时回退。 */
+  private nextPending = 0
   /** states 中值为 -1 的数量；与其余计数之和始终等于 states.length。 */
   private pending = 0
   /** states 中值为 0 的数量；所有 set/replace/init 操作都必须同步维护。 */
@@ -40,6 +42,7 @@ class DownloadStates {
 
   // 创建新的状态列表
   public init() {
+    this.nextPending = 0
     this.states = new Array(store.result.length).fill(-1)
     this.pending = this.states.length
     this.inProgress = 0
@@ -64,6 +67,7 @@ class DownloadStates {
   // 接受传入的状态数据
   // 目前只有在恢复下载的时候使用
   public replace(states: DLStatesI) {
+    this.nextPending = 0
     this.states = states
     this.pending = 0
     this.inProgress = 0
@@ -89,8 +93,9 @@ class DownloadStates {
   // 获取第一个“未开始下载”标记的索引
   public getFirstDownloadItem() {
     const length = this.states.length
-    for (let i = 0; i < length; i++) {
+    for (let i = this.nextPending; i < length; i++) {
       if (this.states[i] === -1) {
+        this.nextPending = i + 1
         this.setState(i, 0)
         return i
       }
@@ -106,12 +111,14 @@ class DownloadStates {
     else if (previous === 0) this.inProgress--
     else if (previous === 1) this.completed--
     this.states[index] = value
+    if (value === -1) this.nextPending = Math.min(this.nextPending, index)
     if (value === -1) this.pending++
     else if (value === 0) this.inProgress++
     else this.completed++
   }
 
   public clear() {
+    this.nextPending = 0
     this.states = []
     this.pending = 0
     this.inProgress = 0

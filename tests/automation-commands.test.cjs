@@ -510,3 +510,54 @@ test('tag-route support does not authorize collections or unrelated bookmark pat
     assert.deepEqual(h.calls, [])
   }
 })
+
+test('bounded start pins durable task, account queue revision, count and one-shot token', async () => {
+  const h = harness()
+  h.store.result = Array(10).fill({})
+  h.prepared(true)
+  const b = { taskId: 42, completed: 3, queueIdentity: 'doc:2', limit: 4 }
+  Object.assign(h.status, {
+    phase: 'PAUSED_RESUMABLE',
+    queueIdentity: 'doc:2',
+    durable: {
+      id: 42,
+      total: 10,
+      completed: 3,
+      pending: 7,
+      inProgress: 0,
+      url: h.window.location.href,
+    },
+    controller: { remainingDownload: 7, taskCount: 0, waitingCount: 0 },
+  })
+  let end
+  h.bindings.registerAutomationDownload({
+    prepared: () => true,
+    start: (e) => {
+      end = e
+      h.states.downloading = true
+    },
+  })
+  const arm = h.managed.arm
+  h.managed.arm = null
+  for (const change of [
+    { limit: 0 },
+    { limit: 5001 },
+    { limit: 1.5 },
+    { queueIdentity: 'other' },
+    { completed: 2 },
+    { taskId: 8 },
+  ]) {
+    const r = await h.api.runAutomationCommand(
+      await h.request('download.batch', { batch: { ...b, ...change } })
+    )
+    assert.equal(r.outcome, 'refused')
+    assert.equal(end, undefined)
+  }
+  h.managed.arm = arm
+  const req = await h.request('download.batch', { batch: b })
+  assert.equal((await h.api.runAutomationCommand(req)).outcome, 'refused')
+  h.managed.arm = null
+  assert.equal((await h.api.runAutomationCommand(req)).outcome, 'accepted')
+  assert.equal(end, 7)
+  assert.equal((await h.api.runAutomationCommand(req)).outcome, 'refused')
+})

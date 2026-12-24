@@ -41,7 +41,7 @@ class DownloadControl {
 
     this.bindEvents()
     registerAutomationDownload({
-      start: () => this.startDownload(),
+      start: (end) => this.startDownload(end),
       pause: () => this.pauseDownload('automation'),
       stop: () => this.stopDownload(),
       prepared: () => this.automationPrepared,
@@ -62,6 +62,9 @@ class DownloadControl {
       ...downloadQueueSnapshot(downloadStates.states, this.taskList),
     }))
     downloadDiagnostics.setAutomationStateProvider(() => ({
+      batchEnd: this.batchEnd ?? null,
+      taskCount: this.activeCount,
+      waitingCount: store.waitingIdList.length,
       remainingDownload: store.remainingDownload,
       resultLength: store.result.length,
       pause: this.pause,
@@ -116,6 +119,10 @@ class DownloadControl {
   // 这里默认设置为 5，是因为国内一些用户的下载速度比较慢，所以不应该同时下载很多文件。
   // 最大值由 Config.downloadThreadMax 定义
 
+  /** 当前小批结束时的累计完成数；普通下载没有批次上限。 */
+  private batchEnd?: number
+  /** 轮询只读计数，不枚举任务或状态。 */
+  private activeCount = 0
   private taskBatch = 0 // 标记任务批次，每次重新下载时改变它的值，传递给后台使其知道这是一次新的下载
 
   private taskList: TaskList = {} // 下载任务列表，使用下载的文件的 id 做 key，保存下载栏编号和它在下载状态列表中的索引
@@ -245,6 +252,16 @@ class DownloadControl {
 
       // 提示文件名变成了UUID 的情况
       // 注意：有些文件是不会返回消息的，所以它们不会触发这个提示
+      if (msg.msg === 'downloaded' || msg.msg === 'download_err') {
+        const task = this.taskList[msg.data?.id]
+        if (
+          !task ||
+          (task.diagnosticId && task.diagnosticId !== msg.data.diagnosticId)
+        ) {
+          if (msg.data?.blobURLFront) URL.revokeObjectURL(msg.data.blobURLFront)
+          return
+        }
+      }
       if (msg.data?.uuid) {
         log.log(lang.transl('_uuid'), 'filenameUUID')
         // 显示作品 id 和异常的文件名，方便用户重新下载这些文件
@@ -576,7 +593,7 @@ class DownloadControl {
   }
 
   // 开始下载
-  private startDownload() {
+  private startDownload(end?: number) {
     if (managedCrawlBlocksDownload()) return
     if (states.busy) {
       return toast.error(lang.transl('_当前任务尚未完成'))
@@ -597,6 +614,7 @@ class DownloadControl {
     }
 
     this.reset()
+    this.batchEnd = end
     this.taskBatch = Date.now() // 修改本批下载任务的标记
     this.taskList = {} // 重置下载任务列表
 
@@ -610,9 +628,11 @@ class DownloadControl {
     EVT.fire('downloadStart')
 
     // 建立并发下载线程
+    const batch = this.taskBatch
     for (let i = 0; i < this.thread; i++) {
       window.setTimeout(() => {
-        this.createDownload(i)
+        if (batch === this.taskBatch && !this.pause && !this.stop)
+          this.createDownload(i)
       }, 0)
     }
 
@@ -654,7 +674,9 @@ class DownloadControl {
       if (states.busy) {
         this.pause = true
         this.pauseReason = reason
-        downloadDiagnostics.finishAll('download-paused')
+        // 正常批次最后一项仍需在事件返回后记录真实的完成或跳过原因。
+        if (reason !== 'batch-checkpoint')
+          downloadDiagnostics.finishAll('download-paused')
         log.warning('⏸️' + lang.transl('_下载已暂停'))
         // 输出空字符串，起到占据一个空行的效果，使得日志看起来更清晰
         log.log('')
@@ -685,10 +707,11 @@ class DownloadControl {
   }
 
   private downloadError(id: string) {
-    this.errorIdList.push(id)
-
-    // 是否继续下载
     const task = this.taskList[id]
+    if (!task) return
+    delete this.taskList[id]
+    this.activeCount--
+    this.errorIdList.push(id)
     const no = task.progressBarIndex
     if (this.checkContinueDownload()) {
       this.createDownload(no)
@@ -710,6 +733,16 @@ class DownloadControl {
     store.remainingDownload = store.result.length - this.downloaded
 
     // 所有文件正常下载完毕（跳过下载的文件也算正常下载）
+    // 最后一批仍走正常完成逻辑。中间批次等所有已分配任务结算后才暂停。
+    if (
+      this.batchEnd !== undefined &&
+      this.downloaded === this.batchEnd &&
+      this.downloaded < store.result.length &&
+      downloadStates.summary().inProgress === 0
+    ) {
+      this.pauseDownload('batch-checkpoint')
+      return
+    }
     if (this.downloaded === store.result.length) {
       log.persistentRefresh('downloadProgress')
       log.success('✅' + lang.transl('_下载完毕'))
@@ -761,8 +794,12 @@ class DownloadControl {
         browserDownloadId: data.browserDownloadId,
       })
     }
-    await Utils.sleep(3000)
     const task = this.taskList[data.id]
+    await Utils.sleep(3000)
+    if (!task || this.taskList[data.id] !== task || this.pause || this.stop)
+      return false
+    delete this.taskList[data.id]
+    this.activeCount--
     // 复位这个任务的状态
     downloadStates.setState(task.index, -1)
     // 建立下载任务，再次下载它
@@ -777,10 +814,13 @@ class DownloadControl {
 
   private downloadOrSkipAFile(data: DonwloadSuccessData | DonwloadSkipData) {
     const task = this.taskList[data.id]
-
+    if (!task || (task.diagnosticId && task.diagnosticId !== data.diagnosticId))
+      return false
     try {
       // 更改这个任务状态为“已完成”
       downloadStates.setState(task.index, 1)
+      delete this.taskList[data.id]
+      this.activeCount--
 
       // 统计已下载数量
       this.setDownloaded()
@@ -819,6 +859,13 @@ class DownloadControl {
 
   /** 查找并建立下载；返回是否已将任务交给新的 Download 实例。 */
   private createDownload(progressBarIndex: number) {
+    if (this.batchEnd !== undefined) {
+      const counts = downloadStates.summary()
+      if (counts.completed + counts.inProgress >= this.batchEnd) {
+        void this.checkCompleteWithError()
+        return false
+      }
+    }
     const index = downloadStates.getFirstDownloadItem()
     if (index === undefined) {
       // 当已经没有需要下载的作品时，检查是否带着错误完成了下载
@@ -827,7 +874,11 @@ class DownloadControl {
       return false
     } else {
       const workData = store.result[index]
+      const task: TaskList[string] = { index, progressBarIndex }
+      this.taskList[workData.id] = task
+      this.activeCount++
       const argument: downloadArgument = {
+        isCurrent: () => this.taskList[workData.id] === task,
         id: workData.id,
         result: workData,
         index: index,
@@ -835,14 +886,12 @@ class DownloadControl {
         taskBatch: this.taskBatch,
       }
 
-      // 保存任务信息
-      this.taskList[workData.id] = {
-        index,
-        progressBarIndex: progressBarIndex,
-      }
-
       // 建立下载
-      new Download(progressBarIndex, argument, index)
+      task.diagnosticId = new Download(
+        progressBarIndex,
+        argument,
+        index
+      ).diagnosticId
       return true
     }
   }
@@ -854,7 +903,8 @@ class DownloadControl {
       !this.stop &&
       states.downloading &&
       this.errorIdList.length > 0 &&
-      this.downloaded + this.errorIdList.length === store.result.length
+      this.downloaded + this.errorIdList.length ===
+        (this.batchEnd ?? store.result.length)
     ) {
       // 进入暂停状态，等待一段时间后自动开始下载，重试下载出错的文件
       const taskBatch = this.taskBatch
@@ -868,12 +918,15 @@ class DownloadControl {
         !this.stop &&
         this.taskBatch === taskBatch
       ) {
-        this.startDownload()
+        this.startDownload(this.batchEnd)
       }
     }
   }
 
   private reset() {
+    this.batchEnd = undefined
+    this.activeCount = 0
+    this.taskList = {}
     this.pause = false
     this.pauseReason = null
     this.stop = false

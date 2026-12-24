@@ -233,6 +233,7 @@ function controller(h) {
   const ctl = Object.create(exports.Controller.prototype)
   Object.assign(ctl, {
     taskBatch: 25,
+    activeCount: 1,
     taskList: { work: { index: 0, progressBarIndex: 0 } },
     pause: false,
     stop: false,
@@ -545,7 +546,7 @@ for (const native of ['complete', 'error', 'simulated']) {
         // 待交付时原生账目已清理，再次通知不重复发送结果。
         await h.onChanged(detail)
         assert.ok(h.revoked.includes('blob:front'))
-        if (native === 'error') assert.equal(h.stored.idList[7][0], '')
+        if (native === 'error') assert.equal(h.stored.idList[7].length, 0)
       }
       assert.equal(h.deliveries.length, 1)
       assert.equal(h.nativeDownloads.length, native === 'simulated' ? 0 : 1)
@@ -593,3 +594,130 @@ for (const native of ['complete', 'error', 'simulated']) {
     })
   }
 }
+
+/** 双重 404 要有相同版本的实证，不能用前面的 5xx 充数。 */
+for (const [sequence, expected, stored] of [
+  [[404], 2, true],
+  [[500], 10, false],
+  [[503], 10, false],
+  [[429], 10, false],
+  [[500, 404, 404], 3, true],
+]) {
+  test('retry policy ' + sequence.join(','), async () => {
+    const h = harness()
+    h.store.loggedUserID = '77'
+    h.dependencies['../Config'].Config.retryMax = 10
+    const { task, arg } = attempt(h)
+    arg.id = '42_p0'
+    arg.result.original =
+      'https://i.pximg.net/img-original/img/2026/12/20/01/02/03/42_p0.png'
+    let hits = 0
+    h.fetch = async () =>
+      new Response(null, {
+        status: sequence[Math.min(hits++, sequence.length - 1)],
+      })
+    await task.download(arg)
+    assert.equal(hits, expected)
+    const writes = h.sent.filter((x) => x.msg === 'ppbd_record_404')
+    assert.equal(writes.length, Number(stored))
+    if (stored) assert.equal(writes[0].asset.url, arg.result.original)
+  })
+}
+
+test('known missing version advances without fetching or claiming a successful save', async () => {
+  const h = harness()
+  const { task, arg } = attempt(h)
+  h.store.loggedUserID = '77'
+  arg.id = '42_p0'
+  arg.result.type = 0
+  arg.result.original =
+    'https://i.pximg.net/img-original/img/2026/12/20/01/02/03/42_p0.png'
+  h.dependencies['./DownloadRecord'].downloadRecord.checkDeduplication =
+    async () => false
+  h.browser.runtime.sendMessage = async (x) => x.msg === 'ppbd_check_404'
+  task.checkWidthHeight = async () => true
+  let fetched = 0
+  task.download = async () => {
+    fetched++
+  }
+  await task.beforeDownload(arg)
+  assert.equal(fetched, 0)
+  assert.equal(
+    h.events.find((e) => e.name === 'skipDownload').data.reason,
+    'cached404'
+  )
+  assert.equal(
+    h.events.some((e) => e.name === 'downloadSuccess'),
+    false
+  )
+  h.browser.runtime.sendMessage = async () => {
+    throw new Error('unavailable')
+  }
+  const next = attempt(h).task
+  next.checkWidthHeight = task.checkWidthHeight
+  next.download = task.download
+  await next.beforeDownload(arg)
+  assert.equal(fetched, 1)
+})
+
+test('terminal tasks release their slots and stale deliveries cannot advance a replacement', () => {
+  const h = harness()
+  const ctl = controller(h)
+  ctl.taskList.work.diagnosticId = 'owned'
+  h.pageListener(pageResult('stale'))
+  assert.equal(h.downloadStates.downloadedCount(), 0)
+  h.pageListener(pageResult('owned'))
+  h.pageListener(pageResult('owned'))
+  assert.equal(h.downloadStates.downloadedCount(), 1)
+  assert.equal(ctl.activeCount, 0)
+  assert.equal(Object.keys(ctl.taskList).length, 0)
+  assert.equal(h.events.filter((e) => e.name === 'downloadSuccess').length, 1)
+})
+
+test('bounded queue admits at most two slots with six workers and a hole', () => {
+  const h = harness()
+  const ctl = controller(h)
+  h.store.result = Array.from({ length: 9 }, (_, i) => ({
+    id: 'w' + i,
+    type: 0,
+  }))
+  h.downloadStates.replace([1, -1, 1, -1, -1, -1, -1, -1, -1])
+  Object.assign(ctl, {
+    thread: 6,
+    taskList: {},
+    activeCount: 0,
+    batchEnd: 4,
+    downloaded: 2,
+  })
+  for (let i = 0; i < 6; i++) ctl.createDownload(i)
+  assert.deepEqual(Object.keys(ctl.taskList), ['w1', 'w3'])
+  assert.equal(ctl.activeCount, 2)
+  for (const id of ['w3', 'w1']) {
+    const data = { id, diagnosticId: ctl.taskList[id].diagnosticId }
+    assert.equal(ctl.downloadOrSkipAFile(data), true)
+  }
+  assert.equal(ctl.activeCount, 0)
+  assert.equal(h.downloadStates.summary().inProgress, 0)
+  assert.equal(h.downloadStates.downloadedCount(), 4)
+  assert.equal(h.downloadStates.states[4], -1)
+})
+
+test('large sparse queue cursor rewinds on save retry and resume', () => {
+  const h = harness(),
+    d = h.downloadStates
+  const arr = Array(120000).fill(1)
+  arr[600] = arr[99999] = arr[119999] = -1
+  d.replace(arr)
+  assert.equal(d.getFirstDownloadItem(), 600)
+  assert.equal(d.getFirstDownloadItem(), 99999)
+  d.setState(600, -1)
+  assert.equal(d.getFirstDownloadItem(), 600)
+  d.setState(600, 1)
+  d.resume()
+  assert.equal(d.getFirstDownloadItem(), 99999)
+  assert.equal(d.getFirstDownloadItem(), 119999)
+  assert.equal(d.getFirstDownloadItem(), undefined)
+  d.clear()
+  d.replace([-1])
+  assert.equal(d.getFirstDownloadItem(), 0)
+})

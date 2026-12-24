@@ -40,7 +40,14 @@ class DownloadRecord {
     'record9',
   ]
 
-  private existedIdList: string[] = [] // 检查文件是否重复时，会查询数据库。查询到的数据的 id 会保存到这个列表里。当向数据库添加记录时，可以先查询这个列表，如果已经有过记录就改为 put 而不是 add，因为添加主键重复的数据会报错
+  /** 仅在记录事务提交后允许在批次间重启，写入失败则本页禁止自动重启。 */
+  private pendingWrites = 0
+  private writeFailed = false
+
+  /** 下载记录是否已经持久化。 */
+  public get writesSettled() {
+    return this.pendingWrites === 0 && !this.writeFailed
+  }
 
   // 从图片 url 里取出日期字符串的正则表达式
   private readonly dateRegExp = /img\/(.*)\//
@@ -79,11 +86,6 @@ class DownloadRecord {
       // 即使文件名在实际下载流程中被修改，也不会影响这里保存的文件名，所以不会影响检测重复文件的功能。
       const result = store.findResult(successData.id)
       result && this.addRecordFromResult(result)
-    })
-
-    // 监听清空下载记录的事件
-    window.addEventListener(EVT.list.clearDownloadRecord, () => {
-      this.existedIdList = []
     })
   }
 
@@ -131,19 +133,31 @@ class DownloadRecord {
 
   /** 传入一个 Result 对象，添加它的下载记录 */
   private async addRecordFromResult(result: Result) {
-    const record = this.createRecord(result)
-    this.addRecordFromRecord(record)
+    try {
+      await this.addRecordFromRecord(this.createRecord(result))
+    } catch (error) {
+      this.writeFailed = true
+      console.error('Download record write failed', error)
+    }
   }
 
-  /** 传入一个构造好的 Record 对象，添加它的下载记录 */
+  /** 按主键直接新增或覆盖，避免先查询及永久保留已查过的 ID。 */
   public async addRecordFromRecord(record: DownloadRecordType) {
-    const storeName = this.getStoreName(record.id)
-    if (this.existedIdList.includes(record.id)) {
-      this.IDB.put(storeName, record)
-    } else {
-      // 先查询有没有这个记录
-      const exists = await this.getRecord(record.id)
-      this.IDB[exists ? 'put' : 'add'](storeName, record)
+    this.pendingWrites++
+    try {
+      await this.dbReady
+      const name = this.getStoreName(record.id)
+      await new Promise<void>((resolve, reject) => {
+        const tx = this.IDB.db!.transaction(name, 'readwrite')
+        tx.oncomplete = () => resolve()
+        tx.onabort = () => reject(tx.error)
+        tx.objectStore(name).put(record)
+      })
+    } catch (error) {
+      this.writeFailed = true
+      throw error
+    } finally {
+      this.pendingWrites--
     }
   }
 
@@ -156,10 +170,6 @@ class DownloadRecord {
       storeName,
       id
     )) as DownloadRecordType | null
-    if (record) {
-      this.existedIdList.push(record.id)
-    }
-    // console.log('getRecord', id, record)
     return record
   }
 

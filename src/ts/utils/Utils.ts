@@ -520,6 +520,7 @@ class Utils {
     )
 
     observer.observe(el)
+    return observer
   }
 
   // 在 Firefox 浏览器里，需要把 response.arrayBuffer 通过 new ArrayBuffer 来复制一份，以通过类型检查

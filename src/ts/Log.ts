@@ -37,8 +37,9 @@ class Log {
     })
   }
 
-  /**每个日志区域显示多少条日志 */
-  // 如果日志条数超出最大值，下载器会创建多个日志区域
+  /** 只观察当前区域，防止回调保留历史节点。 */
+  private observer?: IntersectionObserver
+  /** 每个区域最多显示的日志条数，包含独立的刷新插槽。 */
   private max = 200
 
   /**最新的日志区域里的日志条数。刷新的日志不会计入；换行标签也不会计入（虽然连续的换行会产生空行，看起来有一行空白，但这只是某一条日志内部的换行，所以不会增加日志条数） */
@@ -66,10 +67,7 @@ class Log {
   /**储存会刷新的日志所使用的元素（插槽），可以传入 key 来区分多个刷新区域 */
   // 每个刷新区域使用一个 span 元素，里面的文本会变化
   // 通常用于显示进度，例如 0/10, 1/10, 2/10... 10/10
-  // 如果不传入 key，那么所有的刷新内容会共用 default 插槽
-  private slots: Record<string, HTMLElement> = {
-    default: document.createElement('span'),
-  }
+  private slots = new Map<string, HTMLElement>()
 
   /** 指示是否需要把日志滚动到底部 */
   // 当有日志被添加或刷新，则为 true。滚动到底部之后复位到 false
@@ -122,39 +120,22 @@ class Log {
   */
   private add(str: string, level: number, key: string = '') {
     this.createLogArea()
-    let span = document.createElement('span')
-    if (key) {
-      // 为需要刷新的日志创建插槽
-      if (this.slots[key] === undefined) {
-        this.slots[key] = span
-      } else {
-        span = this.slots[key]
-      }
-      // 虽然刷新的日志不计入总数，但如果某个日志区域里的第一条日志就是刷新日志，就必须把 count 加 1
-      // 否则会因为 count 为 0 而导致这个日志区域被判断为没有内容，从而不会显示
-      if (this.count === 0) {
-        this.count++
-      }
-    } else {
-      this.count++
-
-      // 如果页面上的日志条数达到最大值，则生成一个新的日志区域
-      // 日志数量太多的话会占用很大的内存，同时显示 8000 条日志可能占用接近 1 GB 的内存
-      if (this.count >= this.max) {
-        // 移除 id 属性，也就是 this.activeLogWrapID
-        // 下次输出日志时查找不到这个 id，就会新建一个日志区域
-        this.logWrap.removeAttribute('id')
-        // 滚动到底部。这是该区域里最后一条日志，之后该区域会被解除引用，所以需要立即执行一次
-        this.scrollToBottom(this.logContent)
-      }
-    }
-
+    const span =
+      (key ? this.slots.get(key) : undefined) ?? document.createElement('span')
+    if (key) this.slots.set(key, span)
+    // 只排除本区内重复刷新的行，不能让大量不同的 key 绕过上限。
+    if (span.parentElement !== this.logContent) this.count++
     span.innerHTML = str
     span.style.color = this.levelColor[level]
     span.appendChild(document.createElement('br'))
 
     this.logContent.appendChild(span)
     this.toBottom = true // 需要把日志滚动到底部
+
+    if (this.count >= this.max) {
+      this.logWrap.removeAttribute('id')
+      this.scrollToBottom(this.logContent)
+    }
 
     // 把这条日志保存到记录里
     exportLog.push({ html: span.outerHTML, level, key })
@@ -185,7 +166,7 @@ class Log {
   // 但也不是每个进度完成后都需要调用此方法。如果日志的 key 具有唯一性（例如携带了作品 id），就没有必要调用此方法。只有当 key 不具有唯一性，或者考虑到用户可能会重复抓取同一个作品时（此时即使携带了 id，也依然会重复输出日志），才有必要调用此方法。
   public persistentRefresh(key: string) {
     if (key) {
-      this.slots[key] = document.createElement('span')
+      this.slots.delete(key)
       exportLog.unsetKey(key)
     }
   }
@@ -237,6 +218,15 @@ class Log {
       }
       this.logButtons.insertAdjacentElement('beforebegin', logWrap)
 
+      // 最多五个 200 行的日志区，删除之前先释放跨区插槽。
+      const wraps = this.logArea.querySelectorAll('.' + this.logWrapFlag)
+      for (let i = 0; i < wraps.length - 5; i++) {
+        for (const [key, slot] of this.slots) {
+          if (wraps[i].contains(slot)) this.slots.delete(key)
+        }
+        wraps[i].remove()
+      }
+      this.mouseover = false
       this.logWrap = logWrap
       this.logContent = logContent
 
@@ -266,7 +256,8 @@ class Log {
       }
 
       // 监听新的日志区域的可见性
-      Utils.observeElement(
+      this.observer?.disconnect()
+      this.observer = Utils.observeElement(
         this.logWrap,
         (value: boolean) => {
           this.isVisible = value
@@ -312,7 +303,13 @@ class Log {
   }
 
   public removeAll() {
+    this.observer?.disconnect()
+    this.slots.clear()
     document.getElementById(this.logAreaID)?.remove()
+    this.logArea = document.createElement('div')
+    this.logButtons = document.createElement('div')
+    this.logContent = document.createElement('div')
+    this.logWrap = document.createElement('div')
 
     this.count = 0
     this.show = false
