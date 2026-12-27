@@ -1,3 +1,4 @@
+import { assetRequestMetrics } from './AssetRequestMetrics'
 import browser from 'webextension-polyfill'
 import {
   diagnosticLimits,
@@ -284,6 +285,7 @@ class DownloadDiagnostics {
           title: document.title,
           visibilityState: document.visibilityState,
         },
+        assetRequests: assetRequestMetrics.snapshot(),
         controller,
         activeTasks: active.items,
         activeTasksTotal: active.total,

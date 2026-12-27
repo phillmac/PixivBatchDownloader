@@ -1,8 +1,10 @@
+import { EVT } from '../EVT'
 import browser from 'webextension-polyfill'
 import { Utils } from '../utils/Utils'
 
 /** 全局下载租约协议使用的消息名称。 */
 const globalDownloadLeaseMsg = {
+  backoff: 'global_download_lease_backoff',
   acquire: 'global_download_lease_acquire',
   renew: 'global_download_lease_renew',
   release: 'global_download_lease_release',
@@ -15,12 +17,14 @@ const globalDownloadLeasePortName = 'global-download-lease'
 interface GlobalDownloadLeaseMessage {
   msg: (typeof globalDownloadLeaseMsg)[keyof typeof globalDownloadLeaseMsg]
   requestId: string
+  delayMs?: number
   fileId?: string
   leaseId?: string
 }
 
 /** Service Worker 对全局下载租约请求的响应。 */
 interface GlobalDownloadLeaseReply {
+  throttled?: boolean
   granted: boolean
   leaseId?: string
   retryAfterMs?: number
@@ -79,6 +83,37 @@ class GlobalDownloadLeaseLostError extends Error {
   }
 }
 
+/** 限流时保留未完成的任务，禁止进入普通重试逻辑。 */
+export class DownloadThrottledError extends Error {
+  /** 提供最早可人工重试的时间。 */
+  constructor(public readonly delayMs: number) {
+    super('Media downloads paused')
+  }
+}
+
+/** 解析秒数和 HTTP 日期；服务器提供 Date 时同时考虑时钟偏差。 */
+export function retryDelay(headers: Headers) {
+  const value = headers.get('Retry-After')?.trim()
+  if (!value) return 0
+  if (/^\d+$/.test(value))
+    return Math.min(Number.MAX_SAFE_INTEGER, Number(value) * 1000)
+  if (!/^[A-Za-z]{3,9}[, ]/.test(value)) return 0
+  const target = Date.parse(value)
+  if (!Number.isFinite(target)) return 0
+  const server = Date.parse(headers.get('Date') || '')
+  const now = Date.now()
+  return Math.max(
+    0,
+    target - Math.min(now, Number.isFinite(server) ? server : now)
+  )
+}
+
+/** 暂停当前任务，不设置自动恢复定时器。 */
+export function pauseForThrottle(error: DownloadThrottledError) {
+  console.warn('Media downloads paused. Minimum delay (ms)', error.delayMs)
+  EVT.fire('requestPauseDownload', { reason: 'rate-limited' })
+}
+
 /** 表示一个跨标签页互斥的媒体下载租约。 */
 class GlobalDownloadLease {
   /** 标记这个租约是否已经释放。 */
@@ -107,6 +142,9 @@ class GlobalDownloadLease {
         fileId,
       })
 
+      if (reply?.throttled) {
+        throw new DownloadThrottledError(reply.retryAfterMs || 60000)
+      }
       if (reply?.granted && reply.leaseId) {
         const lease = new GlobalDownloadLease(requestId, reply.leaseId)
         if (cancelled()) {
@@ -124,6 +162,25 @@ class GlobalDownloadLease {
     }
 
     return null
+  }
+
+  /** 在释放租约前提交冷却期限。后台故障也必须暂停本页。 */
+  public async reportThrottle(response: Response): Promise<never> {
+    const delayMs = retryDelay(response.headers)
+    let wait = Math.max(60000, delayMs)
+    try {
+      const reply = await sendGlobalDownloadLeaseMessage({
+        msg: globalDownloadLeaseMsg.backoff,
+        requestId: this.requestId,
+        leaseId: this.leaseId,
+        delayMs,
+      })
+      if (reply.granted && reply.retryAfterMs) wait = reply.retryAfterMs
+      else console.warn('Media cooldown was not acknowledged')
+    } catch {
+      console.warn('Could not persist media cooldown')
+    }
+    throw new DownloadThrottledError(wait)
   }
 
   /** 在响应体确实取得进度后续租；force 用于 EOF 的 fencing 检查。 */
@@ -201,7 +258,14 @@ async function fetchGlobalDownloadBody(
   init?: RequestInit,
   cancelled: () => boolean = () => false
 ): Promise<GlobalDownloadBodyResult<Blob | ArrayBuffer> | null> {
-  const lease = await GlobalDownloadLease.acquire(fileId, cancelled)
+  let lease: GlobalDownloadLease | null
+  try {
+    lease = await GlobalDownloadLease.acquire(fileId, cancelled)
+  } catch (error) {
+    if (!(error instanceof DownloadThrottledError)) throw error
+    if (!cancelled()) pauseForThrottle(error)
+    return null
+  }
   if (!lease) return null
 
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
@@ -210,6 +274,16 @@ async function fetchGlobalDownloadBody(
   try {
     const response = await fetch(url, init)
     if (!response.ok) {
+      if (response.status === 429 || response.status === 503) {
+        try {
+          await lease.reportThrottle(response)
+        } catch (error) {
+          if (!(error instanceof DownloadThrottledError)) throw error
+          if (!cancelled()) pauseForThrottle(error)
+          await response.body?.cancel().catch(() => {})
+          return null
+        }
+      }
       await response.body?.cancel()
       return { response, data: null }
     }

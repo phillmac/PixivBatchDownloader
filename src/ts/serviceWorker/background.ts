@@ -157,6 +157,7 @@ function deliverDownloadResult(
 
 /** 全局下载租约协议使用的消息名称。 */
 const globalDownloadLeaseMsg = {
+  backoff: 'global_download_lease_backoff',
   acquire: 'global_download_lease_acquire',
   renew: 'global_download_lease_renew',
   release: 'global_download_lease_release',
@@ -171,16 +172,19 @@ const globalDownloadLeaseTtlMs = 45000
 /** 前台通过专用 port 发送的租约操作。 */
 interface GlobalDownloadLeaseMessage {
   msg:
+    | typeof globalDownloadLeaseMsg.backoff
     | typeof globalDownloadLeaseMsg.acquire
     | typeof globalDownloadLeaseMsg.renew
     | typeof globalDownloadLeaseMsg.release
   requestId: string
+  delayMs?: number
   fileId?: string
   leaseId?: string
 }
 
 /** 后台对租约操作返回的结果。 */
 interface GlobalDownloadLeaseReply {
+  throttled?: boolean
   granted: boolean
   leaseId?: string
   retryAfterMs?: number
@@ -256,6 +260,10 @@ function isGlobalDownloadLeaseMessage(
   if (value.leaseId !== undefined && typeof value.leaseId !== 'string')
     return false
   return (
+    (value.msg === globalDownloadLeaseMsg.backoff &&
+      typeof value.delayMs === 'number' &&
+      Number.isSafeInteger(value.delayMs) &&
+      value.delayMs >= 0) ||
     value.msg === globalDownloadLeaseMsg.acquire ||
     value.msg === globalDownloadLeaseMsg.renew ||
     value.msg === globalDownloadLeaseMsg.release
@@ -324,7 +332,35 @@ function globalDownloadLeaseMatches(
   )
 }
 
-/** 在已经取得串行化锁的情况下执行 acquire、renew 或 release。 */
+/** 冷却独立于租约和标签页，浏览器重启后仍然有效。 */
+let mediaCooldown: { until: number; floorMs: number } | undefined
+
+/** 在串行租约队列内读取一次持久化期限。 */
+async function loadMediaCooldown() {
+  if (mediaCooldown) return mediaCooldown
+  const { ppbdMediaCooldown: saved } =
+    await browser.storage.local.get('ppbdMediaCooldown')
+  if (saved === undefined) {
+    mediaCooldown = { until: 0, floorMs: 0 }
+    return mediaCooldown
+  }
+  if (
+    !isRecord(saved) ||
+    typeof saved.until !== 'number' ||
+    !Number.isSafeInteger(saved.until) ||
+    saved.until < 0 ||
+    typeof saved.floorMs !== 'number' ||
+    !Number.isSafeInteger(saved.floorMs) ||
+    saved.floorMs < 60000 ||
+    saved.floorMs > 3600000
+  ) {
+    throw new Error('Invalid media cooldown')
+  }
+  mediaCooldown = { until: saved.until, floorMs: saved.floorMs }
+  return mediaCooldown
+}
+
+/** 在已经取得串行化锁的情况下执行租约或冷却操作。 */
 async function handleGlobalDownloadLeaseMessageLocked(
   msg: GlobalDownloadLeaseMessage,
   tabId: number
@@ -333,6 +369,14 @@ async function handleGlobalDownloadLeaseMessageLocked(
   const current = await loadGlobalDownloadLease()
 
   if (msg.msg === globalDownloadLeaseMsg.acquire) {
+    const cooldown = await loadMediaCooldown()
+    if (cooldown.until > now) {
+      return {
+        granted: false,
+        throttled: true,
+        retryAfterMs: cooldown.until - now,
+      }
+    }
     if (current && current.expiresAt > now) {
       if (globalDownloadLeaseMatches(current, tabId, msg.requestId)) {
         return { granted: true, leaseId: current.leaseId }
@@ -364,6 +408,23 @@ async function handleGlobalDownloadLeaseMessageLocked(
     msg.leaseId &&
     globalDownloadLeaseMatches(current, tabId, msg.requestId, msg.leaseId)
   ) {
+    if (msg.msg === globalDownloadLeaseMsg.backoff) {
+      const previous = await loadMediaCooldown()
+      const floorMs =
+        now - previous.until >= 3600000
+          ? 60000
+          : Math.min(3600000, Math.max(60000, previous.floorMs * 2))
+      const until = Math.max(
+        previous.until,
+        Math.min(
+          Number.MAX_SAFE_INTEGER,
+          Date.now() + Math.max(floorMs, msg.delayMs!)
+        )
+      )
+      mediaCooldown = { until, floorMs }
+      await browser.storage.local.set({ ppbdMediaCooldown: mediaCooldown })
+      return { granted: true, retryAfterMs: until - now }
+    }
     if (msg.msg === globalDownloadLeaseMsg.renew) {
       // An expired owner may revive only if nobody has replaced its fencing token.
       const renewed = {
