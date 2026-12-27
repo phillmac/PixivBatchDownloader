@@ -1,3 +1,4 @@
+import { assetRequestMetrics } from './AssetRequestMetrics'
 import browser from 'webextension-polyfill'
 
 declare const JSZip: any
@@ -29,6 +30,8 @@ import { downloadInterval } from './DownloadInterval'
 import { downloadDiagnostics } from './DownloadDiagnostics'
 import { NovelMeta, Result } from '../store/StoreType'
 import {
+  DownloadThrottledError,
+  pauseForThrottle,
   fetchGlobalDownloadBody,
   GlobalDownloadLease,
   GlobalDownloadLeaseLostError,
@@ -147,18 +150,6 @@ class Download {
       })
     }
 
-    // 检查宽高条件和宽高比
-    const checkResult = await this.checkWidthHeight(arg.result)
-    if (!checkResult) {
-      return this.skipDownload(
-        {
-          id: arg.id,
-          reason: 'widthHeight',
-        },
-        lang.transl('_不保存图片因为宽高', Tools.createWorkLink(arg.id))
-      )
-    }
-
     // 按实际请求的版本检查，命中时不占用下载间隔，也不生成成功记录。
     const url = arg.result[settings.imageSize] || arg.result.original
     if (
@@ -175,6 +166,20 @@ class Download {
       log.warning('404 (cached) ' + Tools.createWorkLink(arg.id), 'cached404')
       return this.skipDownload({ id: arg.id, reason: 'cached404' })
     }
+    if (this.cancel) return
+    // 检查宽高条件和宽高比
+    const checkResult = await this.checkWidthHeight(arg.result)
+    if (this.cancel) return
+    if (!checkResult) {
+      return this.skipDownload(
+        {
+          id: arg.id,
+          reason: 'widthHeight',
+        },
+        lang.transl('_不保存图片因为宽高', Tools.createWorkLink(arg.id))
+      )
+    }
+
     if (!this.cancel) await this.download(arg)
   }
 
@@ -201,6 +206,7 @@ class Download {
         fileName: _fileName,
       })
       const blob = await this.getNovelFileURL(result.novelMeta, _fileName)
+      if (this.cancel) return
       const blobURL = URL.createObjectURL(blob)
       downloadDiagnostics.enter(this.diagnosticId, 'novel-blob-ready', {
         fileName: _fileName,
@@ -252,7 +258,15 @@ class Download {
       const chunks: Uint8Array[] = []
 
       try {
-        const response = await fetch(url, { signal: controller.signal })
+        const response = await assetRequestMetrics.fetch(
+          url,
+          controller.signal,
+          this.retry > 0 || this.leaseLossRetry > 0,
+          this.missingURL === url
+        )
+        if (response.status === 429 || response.status === 503) {
+          await lease.reportThrottle(response)
+        }
         contentType = response.headers.get('Content-Type')?.split(';')[0].trim()
         status = response.status
 
@@ -384,6 +398,11 @@ class Download {
       file = null as any
     } catch (error) {
       if (this.cancel) {
+        return
+      }
+
+      if (error instanceof DownloadThrottledError) {
+        pauseForThrottle(error)
         return
       }
 
@@ -722,7 +741,25 @@ class Download {
     // 如果不是第一张图片，则加载图片以获取宽高
     if (result.index > 0) {
       // 始终获取原图的尺寸
-      wh = await Utils.getImageSize(result.original)
+      // 尺寸探测也可能发起网络请求，必须遵守跨标签页冷却。
+      try {
+        const lease = await GlobalDownloadLease.acquire(
+          result.id,
+          () => this.cancel
+        )
+        if (!lease) return false
+        try {
+          wh = await Utils.getImageSize(result.original)
+        } finally {
+          await lease.release()
+        }
+      } catch (error) {
+        if (this.cancel) return false
+        if (error instanceof DownloadThrottledError) pauseForThrottle(error)
+        else
+          EVT.fire('requestPauseDownload', { reason: 'dimension-check-failed' })
+        return false
+      }
     }
 
     // 如果获取宽高失败，则不进行检查

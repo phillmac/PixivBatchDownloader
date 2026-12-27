@@ -74,7 +74,7 @@ function harness() {
     action: { onClicked: { addListener: noop } },
     runtime: {
       onInstalled: { addListener: noop },
-      onConnect: { addListener: noop },
+      onConnect: { addListener: (fn) => (h.onConnect = fn) },
       onMessage: { addListener: (fn) => h.runtimeListeners.push(fn) },
       async sendMessage(message) {
         h.sent.push(message)
@@ -104,6 +104,9 @@ function harness() {
       local: {
         async get() {
           return structuredClone(h.stored)
+        },
+        async remove(key) {
+          delete h.stored[key]
         },
         async set(data) {
           Object.assign(h.stored, structuredClone(data))
@@ -185,7 +188,14 @@ function harness() {
   h.Download = h.load('download/Download.ts').Download
   const leaseModule = h.load('download/GlobalDownloadLease.ts')
   h.LeaseLostError = leaseModule.GlobalDownloadLeaseLostError
-  h.lease = { async renew() {}, async release() {} }
+  h.realAcquire = leaseModule.GlobalDownloadLease.acquire
+  h.lease = {
+    async renew() {},
+    async release() {},
+    async reportThrottle() {
+      throw new leaseModule.DownloadThrottledError(60000)
+    },
+  }
   leaseModule.GlobalDownloadLease.acquire = async () => h.lease
   h.start = () =>
     h.diagnostics.start({
@@ -599,8 +609,8 @@ for (const native of ['complete', 'error', 'simulated']) {
 for (const [sequence, expected, stored] of [
   [[404], 2, true],
   [[500], 10, false],
-  [[503], 10, false],
-  [[429], 10, false],
+  [[503], 1, false],
+  [[429], 1, false],
   [[500, 404, 404], 3, true],
 ]) {
   test('retry policy ' + sequence.join(','), async () => {
@@ -618,6 +628,27 @@ for (const [sequence, expected, stored] of [
       })
     await task.download(arg)
     assert.equal(hits, expected)
+    const counters = h.diagnostics.pageSnapshot().assetRequests['1440m']
+    assert.equal(counters.starts, expected)
+    assert.equal(counters.retries, expected - 1)
+    assert.equal(counters.repeatMissing, Number(stored))
+    if ([429, 503].includes(sequence[0])) {
+      assert.equal(counters.limited + counters.unavailable, 1)
+      assert.equal(
+        h.events.filter(
+          (e) =>
+            e.name === 'requestPauseDownload' &&
+            e.data.reason === 'rate-limited'
+        ).length,
+        1
+      )
+      assert.equal(
+        h.events.some((e) =>
+          ['downloadError', 'skipDownload', 'downloadSuccess'].includes(e.name)
+        ),
+        false
+      )
+    }
     const writes = h.sent.filter((x) => x.msg === 'ppbd_record_404')
     assert.equal(writes.length, Number(stored))
     if (stored) assert.equal(writes[0].asset.url, arg.result.original)
@@ -635,13 +666,18 @@ test('known missing version advances without fetching or claiming a successful s
   h.dependencies['./DownloadRecord'].downloadRecord.checkDeduplication =
     async () => false
   h.browser.runtime.sendMessage = async (x) => x.msg === 'ppbd_check_404'
-  task.checkWidthHeight = async () => true
+  let probes = 0
+  task.checkWidthHeight = async () => {
+    probes++
+    return true
+  }
   let fetched = 0
   task.download = async () => {
     fetched++
   }
   await task.beforeDownload(arg)
   assert.equal(fetched, 0)
+  assert.equal(probes, 0)
   assert.equal(
     h.events.find((e) => e.name === 'skipDownload').data.reason,
     'cached404'
@@ -657,6 +693,7 @@ test('known missing version advances without fetching or claiming a successful s
   next.checkWidthHeight = task.checkWidthHeight
   next.download = task.download
   await next.beforeDownload(arg)
+  assert.equal(probes, 1)
   assert.equal(fetched, 1)
 })
 
@@ -720,4 +757,151 @@ test('large sparse queue cursor rewinds on save retry and resume', () => {
   d.clear()
   d.replace([-1])
   assert.equal(d.getFirstDownloadItem(), 0)
+})
+
+/** 让真实租约客户端连接隔离的 worker，跨重载只保留浏览器存储。 */
+function mediaHarness(stored) {
+  const h = harness()
+  if (stored) h.stored = structuredClone(stored)
+  h.now = 1700000000000
+  h.context.Date = class extends Date {
+    static now() {
+      return h.now
+    }
+  }
+  h.context.crypto = require('node:crypto').webcrypto
+  h.tab = 1
+  h.media = h.load('download/GlobalDownloadLease.ts')
+  h.media.GlobalDownloadLease.acquire = h.realAcquire
+  h.load('serviceWorker/background.ts')
+  h.browser.runtime.connect = ({ name }) => {
+    let send, receive
+    h.onConnect({
+      name,
+      sender: { tab: { id: h.tab } },
+      onMessage: {
+        addListener(fn) {
+          send = fn
+        },
+      },
+      postMessage(reply) {
+        receive(reply)
+      },
+    })
+    return {
+      onMessage: {
+        addListener(fn) {
+          receive = fn
+        },
+      },
+      onDisconnect: { addListener() {} },
+      postMessage(msg) {
+        send(msg)
+      },
+      disconnect() {},
+    }
+  }
+  return h
+}
+
+test('a rate signal pauses media across tabs and worker reloads without replay', async () => {
+  const h = mediaHarness()
+  let hits = 0
+  h.fetch = async () => {
+    hits++
+    return new Response(null, {
+      status: 429,
+      headers: { 'Retry-After': '7500' },
+    })
+  }
+  const run = async () => {
+    const { task, arg } = attempt(h)
+    await task.download(arg)
+    assert.equal(h.events.at(-1).data.reason, 'rate-limited')
+  }
+  await run()
+  assert.equal(h.stored.globalDownloadLease, undefined)
+  assert.equal(h.stored.ppbdMediaCooldown.until, h.now + 7500000)
+  h.tab++
+  await run()
+  assert.equal(hits, 1)
+  const next = mediaHarness(h.stored)
+  const acquire = () => next.realAcquire('media', () => false)
+  next.now += 7499999
+  await assert.rejects(acquire(), next.media.DownloadThrottledError)
+  next.now++
+  const lease = await acquire()
+  await assert.rejects(
+    lease.reportThrottle(new Response(null, { status: 503 })),
+    (e) => e.delayMs === 120000
+  )
+  await lease.release()
+  next.now += 120000 + 3600000
+  const cooled = await acquire()
+  await assert.rejects(
+    cooled.reportThrottle(new Response(null, { status: 429 })),
+    (e) => e.delayMs === 60000
+  )
+  await cooled.release()
+})
+
+test('only the lease owner can report a throttle and auxiliary fetches respect it', async () => {
+  const h = mediaHarness()
+  const lease = await h.realAcquire('media', () => false)
+  h.tab++
+  await assert.rejects(
+    lease.reportThrottle(new Response(null, { status: 429 })),
+    h.media.DownloadThrottledError
+  )
+  assert.equal(h.stored.ppbdMediaCooldown, undefined)
+  h.tab--
+  await lease.release()
+  let hits = 0
+  h.fetch = async () => {
+    hits++
+    return new Response('busy', { status: 503 })
+  }
+  for (let i = 0; i < 2; i++)
+    assert.equal(
+      await h.media.fetchGlobalDownloadBody('unused', 'test', 'blob'),
+      null
+    )
+  assert.equal(hits, 1)
+  assert.equal(h.stored.ppbdMediaCooldown.until, h.now + 60000)
+})
+
+test('Retry-After supports seconds, dates with server skew, malformed and oversized input', () => {
+  const h = mediaHarness()
+  const parse = (value, offset = 0) =>
+    h.media.retryDelay(
+      new Headers({
+        'Retry-After': value,
+        Date: new Date(h.now + offset).toUTCString(),
+      })
+    )
+  assert.equal(parse('120'), 120000)
+  assert.equal(parse(new Date(h.now + 100000).toUTCString(), -20000), 120000)
+  for (const bad of ['-1', '1.5', 'invalid', '']) assert.equal(parse(bad), 0)
+  assert.equal(parse('9'.repeat(32)), Number.MAX_SAFE_INTEGER)
+})
+
+test('page counters expire, omit asset details and distinguish recovery from repeated 404', async () => {
+  const h = mediaHarness()
+  const metrics = h.load('download/AssetRequestMetrics.ts').assetRequestMetrics
+  const run = (retry = false) =>
+    metrics.fetch('sensitive', new AbortController().signal, retry, retry)
+  h.fetch = async () => new Response(null, { status: 404 })
+  await run()
+  h.now += 4500
+  h.fetch = async () => new Response('ok')
+  await run(true)
+  assert.equal(metrics.snapshot()['15m'].okAfterMissing, 1)
+  assert.equal(metrics.snapshot()['15m'].gapsBelow5s, 1)
+  assert.equal(metrics.snapshot()['15m'].repeatMissing, 0)
+  assert.ok(!JSON.stringify(metrics.snapshot()).includes('sensitive'))
+  h.now += 15 * 60000
+  assert.equal(metrics.snapshot()['15m'].starts, 0)
+  assert.equal(metrics.snapshot()['60m'].starts, 2)
+  h.now += 1440 * 60000
+  assert.equal(metrics.snapshot()['1440m'].starts, 0)
 })
