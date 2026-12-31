@@ -8,7 +8,10 @@ import { downloadInterval } from './DownloadInterval'
 import { Tools } from '../Tools'
 import { SendDownload } from './SendDownload'
 import { EVT } from '../EVT'
-import { fetchGlobalDownloadBody } from './GlobalDownloadLease'
+import {
+  DownloadThrottledError,
+  fetchGlobalDownloadBody,
+} from './GlobalDownloadLease'
 
 type EmbeddedImages = null | {
   [key: string]: string
@@ -415,6 +418,7 @@ class DownloadNovelEmbeddedImage {
       return download.data
     } catch (error: Error | any) {
       // 发生网络错误时，有时候请求会立即结束并被捕获。但有时需要等比较长的时间，例如服务器错误的返回了 206 状态码，请求并不会立刻结束，而是要等到浏览器认为请求超时才会报错。可能需要等待 5 分钟
+      if (error instanceof DownloadThrottledError) throw error
       retry++
       // console.log(retry, url)
       if (retry > this.retryMax) {

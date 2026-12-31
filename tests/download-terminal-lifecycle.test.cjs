@@ -164,7 +164,7 @@ function harness() {
     './CheckDownloadCount': {},
   }
   h.context = vm.createContext({
-    console: { error: noop, warn: noop },
+    console: { error: noop, warn: noop, log: noop },
     window,
     Date,
     TextEncoder,
@@ -862,13 +862,166 @@ test('only the lease owner can report a throttle and auxiliary fetches respect i
     return new Response('busy', { status: 503 })
   }
   for (let i = 0; i < 2; i++)
-    assert.equal(
-      await h.media.fetchGlobalDownloadBody('unused', 'test', 'blob'),
-      null
+    await assert.rejects(
+      h.media.fetchGlobalDownloadBody('unused', 'test', 'blob'),
+      h.media.DownloadThrottledError
     )
   assert.equal(hits, 1)
   assert.equal(h.stored.ppbdMediaCooldown.until, h.now + 60000)
 })
+
+/** 用实际合并入口和图片下载器验证限流不能退化成缺失图片。 */
+function throttledMerge(h, asset) {
+  h.store.result = [] // 独立合并没有 DownloadControl 原生下载队列。
+  h.dependencies['../API'] = { API: {} }
+  h.dependencies['./DownloadInterval'].downloadInterval.checkDisable = () =>
+    false
+  h.dependencies['../Tools'].Tools.converNovelEmbeddedImagetUrl = (url) => url
+  h.dependencies['../Tools'].Tools.getLoggedUserID = () => ''
+  h.settings.downloadNovelCoverImage = true
+  h.settings.downloadNovelEmbeddedImage = true
+  h.settings.novelEmbeddedImageSize = 'original'
+  h.settings.novelSaveAs = 'epub'
+  h.settings.saveNovelMeta = true
+  h.dependencies['../Log'].log.persistentRefresh = () => {}
+  h.utils.getExtension = () => 'png'
+  const cover = h.load('download/DownloadNovelCover.ts').downloadNovelCover
+  const embedded = h.load(
+    'download/DownloadNovelEmbeddedImage.ts'
+  ).downloadNovelEmbeddedImage
+  const glossary = h.load(
+    'download/DownloadNovelGlossaryImage.ts'
+  ).downloadNovelGlossaryImage
+  let saves = 0,
+    records = 0,
+    finishes = 0
+  const dependencies = {
+    ...h.dependencies,
+    '../crawl/CrawlRateClient': {
+      CrawlRateClient: class {
+        finish() {
+          finishes++
+        }
+      },
+    },
+    './MergeNovelFileName': {
+      mergeNovelFileName: { getName: () => 'fixture' },
+    },
+    '../download/DownloadNovelCover': { downloadNovelCover: cover },
+    './DownloadNovelEmbeddedImage': { downloadNovelEmbeddedImage: embedded },
+    './DownloadNovelGlossaryImage': { downloadNovelGlossaryImage: glossary },
+  }
+  const exports = {}
+  const source = fs.readFileSync(
+    path.join(__dirname, '../src/ts/download/MergeNovel.ts'),
+    'utf8'
+  )
+  vm.runInContext(
+    `(function(require,exports){${
+      ts.transpileModule(source, {
+        compilerOptions: {
+          module: ts.ModuleKind.CommonJS,
+          target: ts.ScriptTarget.ES2022,
+        },
+      }).outputText
+    }\n})`,
+    h.context
+  )((name) => dependencies[name] || {}, exports)
+  const merge = new exports.MergeNovel()
+  merge.initMergeContext = () => ''
+  merge.checkCanMergeSeries = async () => true
+  merge.logMergeStart = merge.closeSettingsPanelOnSeriesPage = () => {}
+  merge.tryGetNovelIds = async () => {
+    merge.novelIdList = ['fixture']
+    return true
+  }
+  merge.enableSlowModeIfNeeded = () => {}
+  merge.getAllNovelData = async () => {
+    merge.allNovelData = [
+      {
+        id: 'fixture',
+        title: 'fixture',
+        no: 1,
+        embeddedImages: asset === 'embedded' ? { 1: 'unused' } : null,
+      },
+    ]
+  }
+  merge.loadGlossaryData = async () => {
+    merge.glossaryImages =
+      asset === 'glossary'
+        ? [{ urls: { original: 'unused' }, novelImageId: 'fixture' }]
+        : []
+  }
+  merge.loadSeriesData = async () => ({
+    cover: { urls: { original: asset === 'cover' ? 'unused' : '' } },
+  })
+  // 保留实际 mergeByFormat/mergeEPUB/图片阶段，只替换排版和保存 I/O。
+  merge.buildEPUBDescription = () => ''
+  merge.buildEPUBDescriptionWithImages = (description) => description
+  merge.createEPUB = () => ({ add() {}, cover() {}, image() {} })
+  merge.buildEpisodeCoverHtml = async () => ''
+  merge.buildEpisodeMetaHtml = () => ''
+  merge.buildEPUBChapterContent = async () =>
+    asset === 'embedded' ? '[uploadedimage:1]' : ''
+  merge.buildEPUBChapterTitle = () => 'fixture'
+  merge.logDownloadGlossaryImage = () => {}
+  merge.saveEPUBFile = async () => {
+    saves++
+  }
+  merge.downloadSeriesCoverFile = async () => {}
+  merge.logMergeFinished = merge.scheduleReset = () => {}
+  merge.saveMergedNovelDownloadRecords = async () => {
+    records++
+  }
+  return {
+    run: () => merge.merge('fixture'),
+    counts: () => ({ saves, records, finishes }),
+  }
+}
+
+for (const status of [429, 503]) {
+  for (const asset of ['cover', 'embedded', 'glossary']) {
+    test(`standalone merge holds ${asset} on ${status} without save, history or GET replay`, async () => {
+      const h = mediaHarness()
+      let gets = 0
+      h.fetch = async () => {
+        gets++
+        return new Response('busy', { status })
+      }
+      const merge = throttledMerge(h, asset)
+      await assert.rejects(merge.run(), h.media.DownloadThrottledError)
+      assert.deepEqual(merge.counts(), { saves: 0, records: 0, finishes: 1 })
+      assert.equal(gets, 1)
+      assert.equal(h.stored.globalDownloadLease, undefined)
+      assert.equal(h.nativeDownloads.length, 0)
+      assert.equal(h.events.at(-1).data.reason, 'rate-limited')
+      const blocked = throttledMerge(h, asset)
+      await assert.rejects(blocked.run(), h.media.DownloadThrottledError)
+      assert.deepEqual(blocked.counts(), { saves: 0, records: 0, finishes: 1 })
+      assert.equal(gets, 1)
+    })
+  }
+}
+
+for (const asset of ['cover', 'embedded', 'glossary']) {
+  test(`standalone merge preserves successful ${asset} downloads`, async () => {
+    const h = mediaHarness()
+    let gets = 0
+    h.fetch = async () => {
+      gets++
+      return new Response('image')
+    }
+    const merge = throttledMerge(h, asset)
+    assert.equal(await merge.run(), 1)
+    assert.deepEqual(merge.counts(), { saves: 1, records: 1, finishes: 1 })
+    assert.equal(gets, 1)
+    assert.equal(h.stored.globalDownloadLease, undefined)
+    assert.equal(
+      h.events.some((e) => e.name === 'requestPauseDownload'),
+      false
+    )
+  })
+}
 
 test('Retry-After supports seconds, dates with server skew, malformed and oversized input', () => {
   const h = mediaHarness()

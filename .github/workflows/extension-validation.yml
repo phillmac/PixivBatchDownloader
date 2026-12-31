@@ -1,0 +1,40 @@
+name: Extension validation
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  npm-scan:
+    uses: ./.github/workflows/npm-compromise-scan.yml
+
+  validate:
+    needs: npm-scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      NODE_OPTIONS: --max-old-space-size=1024
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Run offline regression suites
+        run: node --test --test-concurrency=1 tests/*.test.cjs
+      - name: Check TypeScript
+        run: node node_modules/typescript/bin/tsc --noEmit
+      - name: Build extension
+        run: npm run ts
+      - name: Package extension
+        run: node pack.js
+      - name: Verify package and static worker parity
+        run: python3 tests/verify-package.py

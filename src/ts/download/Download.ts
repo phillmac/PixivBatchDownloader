@@ -921,6 +921,7 @@ class Download {
         }
       } catch (error) {
         // 如果网络请求失败，重试最多 3 次
+        if (error instanceof DownloadThrottledError) throw error
         if (retryCount <= 3) {
           return this.downloadUgoiraThumbnail(
             result,

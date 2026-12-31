@@ -264,7 +264,8 @@ async function fetchGlobalDownloadBody(
   } catch (error) {
     if (!(error instanceof DownloadThrottledError)) throw error
     if (!cancelled()) pauseForThrottle(error)
-    return null
+    // 调用者必须保留限流结果，不能继续生成缺少图片的小说。
+    throw error
   }
   if (!lease) return null
 
@@ -281,7 +282,7 @@ async function fetchGlobalDownloadBody(
           if (!(error instanceof DownloadThrottledError)) throw error
           if (!cancelled()) pauseForThrottle(error)
           await response.body?.cancel().catch(() => {})
-          return null
+          throw error
         }
       }
       await response.body?.cancel()

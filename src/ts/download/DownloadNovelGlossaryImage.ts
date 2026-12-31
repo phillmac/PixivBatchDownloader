@@ -3,7 +3,10 @@ import { lang } from '../Language'
 import { SendDownload } from './SendDownload'
 import { Tools } from '../Tools'
 import { settings } from '../setting/Settings'
-import { fetchGlobalDownloadBody } from './GlobalDownloadLease'
+import {
+  DownloadThrottledError,
+  fetchGlobalDownloadBody,
+} from './GlobalDownloadLease'
 
 type Urls = {
   '240mw': string
@@ -116,6 +119,8 @@ class DownloadNovelGlossaryImage {
       }
       return download.data
     } catch (error: Error | any) {
+      // 限流不能降级为缺失图片，否则会保存不完整的合并结果。
+      if (error instanceof DownloadThrottledError) throw error
       retry++
       // console.log(retry, url)
       if (retry > this.retryMax) {
