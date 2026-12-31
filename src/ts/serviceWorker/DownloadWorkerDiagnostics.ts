@@ -1,4 +1,5 @@
 import browser from 'webextension-polyfill'
+import { workerAssetStage } from './AssetAttemptJournal'
 import {
   diagnosticBytes,
   diagnosticLimits,
@@ -62,6 +63,7 @@ class DownloadWorkerDiagnostics {
     details: Record<string, unknown> = {}
   ) {
     if (!diagnosticId) return
+    workerAssetStage(tabId, diagnosticId, stage)
     const key = `${tabId}:${diagnosticId}`
     const previous = this.active.get(key)
     if (!previous && this.active.size >= ACTIVE_LIMIT) {

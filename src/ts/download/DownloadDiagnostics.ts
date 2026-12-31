@@ -1,4 +1,5 @@
 import { assetRequestMetrics } from './AssetRequestMetrics'
+import { assetAttemptEvidence } from './AssetAttemptEvidence'
 import browser from 'webextension-polyfill'
 import {
   diagnosticLimits,
@@ -97,6 +98,12 @@ class DownloadDiagnostics {
 
   /** 注册只读诊断快照消息处理器。 */
   constructor() {
+    assetAttemptEvidence.configure((record) =>
+      browser.runtime.sendMessage({
+        msg: 'record_asset_attempt_evidence',
+        record,
+      })
+    )
     browser.runtime.onMessage.addListener((msg: unknown) => {
       if (isGetDownloadDiagnosticsMessage(msg)) {
         return this.getReport()
@@ -128,6 +135,7 @@ class DownloadDiagnostics {
       this.evictedTasks++
     }
     const diagnosticId = `${context.taskBatch}:${context.index}:${++this.sequence}`
+    assetAttemptEvidence.start(diagnosticId, context.taskBatch, context.index)
     const now = performance.now()
     const at = new Date().toISOString()
     this.active.set(diagnosticId, {
@@ -152,6 +160,7 @@ class DownloadDiagnostics {
     stage: string,
     details?: Record<string, unknown>
   ) {
+    assetAttemptEvidence.stage(diagnosticId, stage, details)
     const task = this.active.get(diagnosticId)
     if (!task) return
     stage = diagnosticText(stage)
@@ -178,6 +187,10 @@ class DownloadDiagnostics {
     total: number,
     fileName?: string
   ) {
+    assetAttemptEvidence.stage(diagnosticId, 'body-progress', {
+      loadedBytes: loaded,
+      totalBytes: total,
+    })
     const task = this.active.get(diagnosticId)
     if (!task) return
     const now = performance.now()
@@ -286,6 +299,7 @@ class DownloadDiagnostics {
           visibilityState: document.visibilityState,
         },
         assetRequests: assetRequestMetrics.snapshot(),
+        attemptEvidenceHealth: assetAttemptEvidence.health(),
         controller,
         activeTasks: active.items,
         activeTasksTotal: active.total,

@@ -7,6 +7,7 @@ import { fileName } from '../FileName'
 import { Utils } from '../utils/Utils'
 import { Result } from '../store/StoreType'
 import { DownloadRecordManager } from './DownloadRecordManager'
+import { assetAttemptEvidence } from './AssetAttemptEvidence'
 
 export interface DownloadRecordType {
   id: string
@@ -85,7 +86,7 @@ class DownloadRecord {
       // 所以下载器在保存和判断重复文件时，使用的都是 filename.createFileName() 生成的文件名
       // 即使文件名在实际下载流程中被修改，也不会影响这里保存的文件名，所以不会影响检测重复文件的功能。
       const result = store.findResult(successData.id)
-      result && this.addRecordFromResult(result)
+      result && this.addRecordFromResult(result, successData.diagnosticId)
     })
   }
 
@@ -132,10 +133,12 @@ class DownloadRecord {
   }
 
   /** 传入一个 Result 对象，添加它的下载记录 */
-  private async addRecordFromResult(result: Result) {
+  private async addRecordFromResult(result: Result, diagnosticId?: string) {
     try {
       await this.addRecordFromRecord(this.createRecord(result))
+      assetAttemptEvidence.stage(diagnosticId, 'history-committed')
     } catch (error) {
+      assetAttemptEvidence.stage(diagnosticId, 'history-failed')
       this.writeFailed = true
       console.error('Download record write failed', error)
     }

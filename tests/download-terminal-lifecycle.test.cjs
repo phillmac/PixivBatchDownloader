@@ -35,6 +35,7 @@ function harness() {
     listeners: new Map(),
     runtimeListeners: [],
     sent: [],
+    evidencePackets: [],
     deliveries: [],
     nativeDownloads: [],
     revoked: [],
@@ -77,6 +78,14 @@ function harness() {
       onConnect: { addListener: (fn) => (h.onConnect = fn) },
       onMessage: { addListener: (fn) => h.runtimeListeners.push(fn) },
       async sendMessage(message) {
+        if (message.msg === 'record_asset_attempt_evidence') {
+          h.evidencePackets.push(message.record)
+          if (h.evidenceFailure)
+            throw new Error('diagnostic persistence failed')
+          return h.journal
+            ? h.journal.persistAssetAttempt(message.record)
+            : { stored: true }
+        }
         h.sent.push(message)
         return { stored: true }
       },
@@ -183,6 +192,7 @@ function harness() {
   })
   h.load = diagnosticsLoader(h.context, h.dependencies)
   h.diagnostics = h.load('download/DownloadDiagnostics.ts').downloadDiagnostics
+  h.evidence = h.load('download/AssetAttemptEvidence.ts').assetAttemptEvidence
   h.downloadStates = h.load('download/DownloadStates.ts').downloadStates
   h.downloadStates.replace([0])
   h.Download = h.load('download/Download.ts').Download
@@ -225,6 +235,7 @@ function controller(h) {
   const dependencies = {
     ...h.dependencies,
     './DownloadDiagnostics': { downloadDiagnostics: h.diagnostics },
+    './AssetAttemptEvidence': { assetAttemptEvidence: h.evidence },
     './DownloadStates': { downloadStates: h.downloadStates },
     '../download/Download': { Download: h.Download },
   }
@@ -1057,4 +1068,437 @@ test('page counters expire, omit asset details and distinguish recovery from rep
   assert.equal(metrics.snapshot()['60m'].starts, 2)
   h.now += 1440 * 60000
   assert.equal(metrics.snapshot()['1440m'].starts, 0)
+})
+
+/** 从真实发送快照合并同一次尝试的阶段。 */
+function attemptRecords(h) {
+  const merge = h.load('download/AssetAttemptEvidence.ts').mergeAttempt
+  const records = new Map()
+  for (const packet of h.evidencePackets)
+    records.set(packet.id, merge(records.get(packet.id), packet))
+  return [...records.values()]
+}
+
+for (const failure of [
+  'incomplete-body',
+  'lease-loss',
+  'lease-failure',
+  'downstream-error',
+]) {
+  test(`attempt evidence separates HTTP 200, body completion and ${failure} retry`, async () => {
+    const h = harness()
+    const { task, arg } = attempt(h)
+    let requests = 0,
+      renewals = 0
+    h.fetch = async () => {
+      requests++
+      if (failure === 'incomplete-body' && requests === 1) {
+        let read = false
+        return new Response(
+          new ReadableStream({
+            pull(controller) {
+              if (read) controller.error(new Error('incomplete body'))
+              else {
+                read = true
+                controller.enqueue(new Uint8Array([1, 2, 3]))
+              }
+            },
+          })
+        )
+      }
+      return new Response('complete')
+    }
+    h.lease.renew = async () => {
+      if (failure === 'lease-loss' && renewals++ === 0)
+        throw new h.LeaseLostError()
+      if (failure === 'lease-failure' && renewals++ === 0)
+        throw new Error('lease port unavailable')
+    }
+    if (failure === 'downstream-error') {
+      arg.result.type = 0
+      let filters = 0
+      task.checkColor = async () => {
+        if (filters++ === 0) throw new Error('downstream filter failed')
+      }
+    }
+    await task.download(arg)
+    await flush()
+    const records = attemptRecords(h)
+    assert.equal(requests, 2)
+    assert.equal(records.length, 2)
+    assert.equal(records[0].status, 200)
+    assert.equal(
+      records[0].stages['body-complete'] !== undefined,
+      failure === 'downstream-error'
+    )
+    assert.equal(records[0].rare, true)
+    assert.equal(records[1].parent, records[0].id)
+    assert.equal(records[1].reason, failure)
+    assert.ok(records[1].stages['body-complete'] !== undefined)
+    assert.equal(records[1].stages['browser-download-complete'], undefined)
+    assert.equal(records[1].stages['history-committed'], undefined)
+    assert.equal(h.sent.filter((m) => m.msg === 'save_work_file').length, 1)
+  })
+}
+
+test('failed diagnostic persistence does not create GETs or change a successful save handoff', async () => {
+  const h = harness()
+  h.evidenceFailure = true
+  const { task, arg } = attempt(h)
+  let requests = 0
+  h.fetch = async () => {
+    requests++
+    return new Response('complete')
+  }
+  await task.download(arg)
+  await flush()
+  assert.equal(requests, 1)
+  assert.equal(task.retry + task.leaseLossRetry, 0)
+  assert.equal(h.sent.filter((m) => m.msg === 'save_work_file').length, 1)
+  assert.ok(h.evidence.health().persistenceFailures > 0)
+})
+
+test('browser save failure links the actual replacement Download request to the completed body', async () => {
+  const h = harness(),
+    ctl = controller(h)
+  const { task, arg, id } = attempt(h)
+  h.store.result = [arg.result]
+  h.settings.downType2 = true
+  h.dependencies['./DownloadRecord'].downloadRecord.checkDeduplication =
+    async () => false
+  ctl.taskList.work.diagnosticId = id
+  let requests = 0
+  h.fetch = async () => {
+    requests++
+    return new Response('complete')
+  }
+  await task.download(arg)
+  await flush()
+  h.pageListener(pageResult(id, 'download_err', 'FILE_FAILED'))
+  assert.equal(h.sleeps.length, 1)
+  h.sleeps[0].resolve()
+  await flush()
+  await flush()
+  const records = attemptRecords(h)
+  assert.equal(requests, 2)
+  assert.equal(records.length, 2)
+  assert.notEqual(ctl.taskList.work.diagnosticId, id)
+  assert.equal(records[1].reason, 'browser-save-retry')
+  assert.equal(records[1].parent, records[0].id)
+  assert.ok(records[0].stages['body-complete'] !== undefined)
+  assert.ok(records[0].stages['page-download-error'] !== undefined)
+  assert.equal(h.downloadStates.downloadedCount(), 0)
+})
+
+test('durable rare attempts survive worker/document reload and normal-record eviction', async () => {
+  const h = harness()
+  const journal = h.load('serviceWorker/AssetAttemptJournal.ts')
+  const { task, arg } = attempt(h)
+  h.fetch = async () => new Response('complete')
+  await task.download(arg)
+  await flush()
+  const record = h.evidence.packet(task.diagnosticId)
+  record.rare = true
+  record.stages['browser-download-error'] = Date.now()
+  await journal.persistAssetAttempt(record)
+  for (let i = 0; i < 90; i++) {
+    await journal.persistAssetAttempt({
+      ...record,
+      id: `fixture-document:${i}`,
+      rare: false,
+      stages: {},
+    })
+  }
+  const next = harness()
+  next.stored = structuredClone(h.stored)
+  const reloaded = next.load('serviceWorker/AssetAttemptJournal.ts')
+  const summary = await reloaded.assetAttemptSummary()
+  assert.equal(summary.retained, 65)
+  assert.equal(summary.rare, 1)
+  assert.equal(summary.evictions, 26)
+  assert.equal(summary.stages['browser-download-error'], 1)
+  const exported = JSON.stringify(summary)
+  for (const privateValue of [
+    record.id,
+    'position',
+    'batch',
+    'example.invalid',
+    'work.zip',
+  ])
+    assert.ok(!exported.includes(privateValue))
+  assert.ok(
+    JSON.stringify(next.stored.ppbdAssetAttemptEvidenceV1).length < 524288
+  )
+})
+
+for (const status of [429, 503]) {
+  test(`initial HTTP ${status} evidence survives routine traffic and worker reload`, async () => {
+    const h = harness()
+    h.journal = h.load('serviceWorker/AssetAttemptJournal.ts')
+    const { task, arg } = attempt(h)
+    let requests = 0
+    h.fetch = async () => {
+      requests++
+      return new Response(null, { status })
+    }
+    await task.download(arg)
+    await flush()
+    const record = h.evidence.packet(task.diagnosticId)
+    assert.equal(requests, 1)
+    assert.equal(task.retry + task.leaseLossRetry, 0)
+    assert.equal(h.sent.filter((m) => m.msg === 'save_work_file').length, 0)
+    assert.equal(record.status, status)
+    assert.equal(record.reason, 'initial-or-restored')
+    assert.equal(record.rare, true)
+    assert.ok(record.stages['rate-limited'] !== undefined)
+    assert.equal(record.stages['request-failed'], undefined)
+    assert.equal(record.stages['body-complete'], undefined)
+    await h.journal.persistAssetAttempt(record)
+    for (let i = 0; i < 90; i++) {
+      await h.journal.persistAssetAttempt({
+        ...record,
+        id: `fixture-document:${i}`,
+        status: 200,
+        rare: false,
+        stages: { 'body-complete': Date.now() },
+      })
+    }
+    const next = harness()
+    next.stored = structuredClone(h.stored)
+    const summary = await next
+      .load('serviceWorker/AssetAttemptJournal.ts')
+      .assetAttemptSummary()
+    assert.equal(summary.retained, 65)
+    assert.equal(summary.rare, 1)
+    assert.equal(summary.evictions, 26)
+    assert.equal(summary.stages['rate-limited'], 1)
+    assert.equal(summary.successfulResponses, 64)
+  })
+}
+
+test('late page snapshots cannot erase actual worker save completion', async () => {
+  const h = harness()
+  worker(h)
+  const { task, arg, id } = attempt(h)
+  await task.download(arg)
+  await flush()
+  const message = h.sent.find((m) => m.msg === 'save_work_file')
+  await h.workerListener(message, { tab: { id: 7 } })
+  await h.onChanged({ id: 1, state: { current: 'complete' } })
+  await flush()
+  const journal = h.load('serviceWorker/AssetAttemptJournal.ts')
+  await journal.persistAssetAttempt(h.evidence.packet(id))
+  const summary = await journal.assetAttemptSummary()
+  assert.equal(summary.successfulResponses, 1)
+  assert.equal(summary.stages['body-complete'], 1)
+  assert.equal(summary.stages['browser-download-complete'], 1)
+  assert.equal(summary.stages['history-committed'], 0)
+})
+
+test('stalled diagnostics stay bounded without holding the native transfer', async () => {
+  const h = harness()
+  h.evidence.configure(() => new Promise(() => {}))
+  for (let i = 0; i < 400; i++) {
+    h.evidence.start(`task-${i}`, 25, i)
+    h.evidence.begin(`task-${i}`, true)
+    h.evidence.stage(`task-${i}`, 'fetch-start')
+  }
+  const health = h.evidence.health()
+  assert.equal(health.retainedTasks, 256)
+  assert.equal(health.pending, 32)
+  assert.equal(health.inFlight, 1)
+  assert.ok(health.queueDrops > 0)
+  let gets = 0
+  h.fetch = async () => {
+    gets++
+    return new Response('complete')
+  }
+  const { task, arg } = attempt(h)
+  await task.download(arg)
+  assert.equal(gets, 1)
+  assert.equal(h.sent.filter((m) => m.msg === 'save_work_file').length, 1)
+})
+
+test('actual storage rejection leaves one GET and one native save handoff', async () => {
+  const h = harness()
+  h.journal = h.load('serviceWorker/AssetAttemptJournal.ts')
+  h.browser.storage.local.set = async () => {
+    throw new Error('storage unavailable')
+  }
+  const { task, arg } = attempt(h)
+  let gets = 0
+  h.fetch = async () => {
+    gets++
+    return new Response('complete')
+  }
+  await task.download(arg)
+  await flush()
+  const reply = await h.journal.persistAssetAttempt(
+    h.evidence.packet(task.diagnosticId)
+  )
+  assert.equal(reply.stored, false)
+  assert.equal(gets, 1)
+  assert.equal(h.sent.filter((m) => m.msg === 'save_work_file').length, 1)
+  assert.ok((await h.journal.assetAttemptSummary()).failures > 0)
+})
+
+test('real lease acquire, forced EOF renewal and release remain independent of diagnostics', async () => {
+  const h = mediaHarness()
+  const { task, arg, id } = attempt(h)
+  await task.download(arg)
+  await flush()
+  const record = h.evidence.packet(id)
+  for (const phase of [
+    'lease-acquired',
+    'lease-renewed',
+    'lease-released',
+    'body-eof',
+    'body-complete',
+  ]) {
+    assert.ok(record.stages[phase] !== undefined, phase)
+  }
+  assert.equal(record.renewals, 1)
+  assert.equal(h.stored.globalDownloadLease, undefined)
+  const lease = await h.realAcquire(
+    'media',
+    () => false,
+    () => {
+      throw new Error('diagnostic callback failed')
+    }
+  )
+  await lease.renew(true)
+  await lease.release()
+  assert.equal(h.stored.globalDownloadLease, undefined)
+})
+
+for (const outcome of ['commit', 'abort']) {
+  test(`history evidence waits for the actual IndexedDB transaction: ${outcome}`, async () => {
+    const h = harness()
+    let tx
+    h.dependencies['../utils/IndexedDB'] = {
+      IndexedDB: class {
+        async open() {
+          this.db = {
+            transaction() {
+              tx = {
+                objectStore: () => ({ put() {} }),
+                error: new Error('abort'),
+              }
+              return tx
+            },
+          }
+        }
+      },
+    }
+    h.dependencies['./DownloadRecordManager'] = {
+      DownloadRecordManager: class {},
+    }
+    const history = h.load('download/DownloadRecord.ts').downloadRecord
+    await history.dbReady
+    const { task, arg, id } = attempt(h)
+    h.store.findResult = () => ({
+      ...arg.result,
+      id: '123_p0',
+      original:
+        'https://i.pximg.net/img-original/img/2026/12/31/00/00/00/123_p0.jpg',
+    })
+    await task.download(arg)
+    h.EVT.fire('downloadSuccess', { id: arg.id, diagnosticId: id })
+    await flush()
+    assert.equal(h.evidence.packet(id).stages['history-committed'], undefined)
+    assert.equal(history.writesSettled, false)
+    tx[outcome === 'commit' ? 'oncomplete' : 'onabort']()
+    await flush()
+    const record = h.evidence.packet(id)
+    assert.ok(
+      record.stages[
+        outcome === 'commit' ? 'history-committed' : 'history-failed'
+      ] !== undefined
+    )
+    assert.equal(history.writesSettled, outcome === 'commit')
+  })
+}
+
+test('contradictory response evidence is retained as a conflict, never overwritten', async () => {
+  const h = harness()
+  const { task, arg, id } = attempt(h)
+  await task.download(arg)
+  const record = h.evidence.packet(id)
+  const journal = h.load('serviceWorker/AssetAttemptJournal.ts')
+  assert.equal((await journal.persistAssetAttempt(record)).stored, true)
+  assert.equal(
+    (await journal.persistAssetAttempt({ ...record, status: 404 })).stored,
+    false
+  )
+  const summary = await journal.assetAttemptSummary()
+  assert.equal(summary.conflicts, 1)
+  assert.equal(summary.successfulResponses, 1)
+})
+
+test('an invalid existing journal is preserved rather than replaced with empty evidence', async () => {
+  const h = harness()
+  const { task, arg, id } = attempt(h)
+  await task.download(arg)
+  h.stored.ppbdAssetAttemptEvidenceV1 = {
+    schema: 99,
+    records: [{ retained: 'unknown evidence' }],
+  }
+  const before = JSON.stringify(h.stored)
+  const journal = h.load('serviceWorker/AssetAttemptJournal.ts')
+  assert.equal(
+    (await journal.persistAssetAttempt(h.evidence.packet(id))).stored,
+    false
+  )
+  assert.equal((await journal.assetAttemptSummary()).unavailable, true)
+  assert.equal(JSON.stringify(h.stored), before)
+})
+
+test('corrupt persisted fields and counters cannot be silently normalized during a later write', async () => {
+  const h = harness()
+  const { task, arg, id } = attempt(h)
+  await task.download(arg)
+  const journal = h.load('serviceWorker/AssetAttemptJournal.ts')
+  const record = h.evidence.packet(id)
+  await journal.persistAssetAttempt(record)
+  const valid = structuredClone(h.stored.ppbdAssetAttemptEvidenceV1)
+  for (const corrupt of [
+    (v) => {
+      v.records[0].status = -1
+    },
+    (v) => {
+      v.records[0].loaded = '7'
+    },
+    (v) => {
+      delete v.records[0].renewals
+    },
+    (v) => {
+      v.records[0].rare = 1
+    },
+    (v) => {
+      v.records[0].stages['fetch-response'] = 'invalid'
+    },
+    (v) => {
+      v.records[0].stages['unrecognized-stage'] = 1
+    },
+    (v) => {
+      v.records[0].unrecognizedField = 'preserve'
+    },
+    (v) => {
+      v.evictions = -1
+    },
+    (v) => {
+      v.queueDrops = '1'
+    },
+    (v) => {
+      delete v.failures
+    },
+  ]) {
+    const broken = structuredClone(valid)
+    corrupt(broken)
+    h.stored.ppbdAssetAttemptEvidenceV1 = broken
+    const before = JSON.stringify(h.stored)
+    assert.equal((await journal.persistAssetAttempt(record)).stored, false)
+    assert.equal((await journal.assetAttemptSummary()).unavailable, true)
+    assert.equal(JSON.stringify(h.stored), before)
+  }
 })

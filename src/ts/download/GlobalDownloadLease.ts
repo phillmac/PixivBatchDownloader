@@ -125,13 +125,24 @@ class GlobalDownloadLease {
   /** 只能通过 acquire() 创建租约实例。 */
   private constructor(
     private readonly requestId: string,
-    private readonly leaseId: string
+    private readonly leaseId: string,
+    private readonly evidence?: (stage: string) => void
   ) {}
+
+  /** 诊断回调不能改变租约或原生重试语义。 */
+  private note(stage: string) {
+    try {
+      this.evidence?.(stage)
+    } catch {
+      /* 旁路诊断失败不影响租约。 */
+    }
+  }
 
   /** 等待并获取一个全局下载租约；取消等待时返回 null。 */
   public static async acquire(
     fileId: string,
-    cancelled: () => boolean
+    cancelled: () => boolean,
+    evidence?: (stage: string) => void
   ): Promise<GlobalDownloadLease | null> {
     const requestId = crypto.randomUUID()
 
@@ -146,7 +157,12 @@ class GlobalDownloadLease {
         throw new DownloadThrottledError(reply.retryAfterMs || 60000)
       }
       if (reply?.granted && reply.leaseId) {
-        const lease = new GlobalDownloadLease(requestId, reply.leaseId)
+        const lease = new GlobalDownloadLease(
+          requestId,
+          reply.leaseId,
+          evidence
+        )
+        lease.note('lease-acquired')
         if (cancelled()) {
           await lease.release()
           return null
@@ -186,6 +202,7 @@ class GlobalDownloadLease {
   /** 在响应体确实取得进度后续租；force 用于 EOF 的 fencing 检查。 */
   public async renew(force = false): Promise<void> {
     if (this.released) {
+      this.note('lease-lost')
       throw new GlobalDownloadLeaseLostError()
     }
 
@@ -200,10 +217,12 @@ class GlobalDownloadLease {
     })
 
     if (!reply?.granted) {
+      this.note('lease-lost')
       throw new GlobalDownloadLeaseLostError()
     }
 
     this.lastRenewAt = Date.now()
+    this.note('lease-renewed')
   }
 
   /** 尽力释放租约；释放失败时让后台 TTL 最终回收它。 */
@@ -214,12 +233,14 @@ class GlobalDownloadLease {
     this.released = true
 
     try {
-      await sendGlobalDownloadLeaseMessage({
+      const reply = await sendGlobalDownloadLeaseMessage({
         msg: globalDownloadLeaseMsg.release,
         requestId: this.requestId,
         leaseId: this.leaseId,
       })
+      this.note(reply?.granted ? 'lease-released' : 'lease-release-unconfirmed')
     } catch (error) {
+      this.note('lease-release-unconfirmed')
       // 释放失败时仍然有后台 TTL 兜底，不应把已经成功获取的文件变成下载失败
       console.warn('Failed to release global download lease', error)
     }
