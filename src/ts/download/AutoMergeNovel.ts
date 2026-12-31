@@ -7,6 +7,8 @@ import { settings } from '../setting/Settings'
 import { toast } from '../Toast'
 import { Utils } from '../utils/Utils'
 import { MergeNovel } from './MergeNovel'
+import { DownloadThrottledError } from './GlobalDownloadLease'
+import { states } from '../store/States'
 
 // 抓取小说时，如果某个小说属于系列小说，则合并这个系列小说
 class AutoMergeNovel {
@@ -147,13 +149,31 @@ class AutoMergeNovel {
       return false
     this.workingId = workingId
     const seriesTitleLog = this.idTitleMap[this.workingId]
-    const novelTotal = await new MergeNovel().merge(
-      this.workingId,
-      seriesTitleLog,
-      true,
-      generation,
-      permit
-    )
+    // 旧抓取的失败不能停止后来建立的新队列。
+    const ownedQueue = this.pendingQueue
+    let novelTotal: number
+    try {
+      novelTotal = await new MergeNovel().merge(
+        this.workingId,
+        seriesTitleLog,
+        true,
+        generation,
+        permit
+      )
+    } catch (error) {
+      if (!(error instanceof DownloadThrottledError)) throw error
+      if (
+        this.pendingQueue !== ownedQueue ||
+        (generation !== undefined && !ownsCrawl(generation))
+      )
+        return false
+      // 保留未成功系列，停止本轮抓取；不能让通用网络重试再次进入等待队列。
+      this.stop = true
+      this.workingId = ''
+      states.stopCrawl = true
+      EVT.fire('stopCrawl')
+      return false
+    }
 
     if (
       this.stop ||
