@@ -26,6 +26,33 @@ function count(value: unknown): number {
     : 0
 }
 
+/** 已存记录必须精确有效；消息白名单的默认值不能静默修复损坏证据。 */
+function storedAttempt(value: unknown): AssetAttempt | undefined {
+  const record = cleanAttempt(value)
+  if (!record || !value || typeof value !== 'object' || Array.isArray(value))
+    return
+  const raw = value as Record<string, unknown>
+  if (
+    Object.keys(raw).some(
+      (key) => !Object.prototype.hasOwnProperty.call(record, key)
+    )
+  )
+    return
+  for (const key of Object.keys(record) as (keyof AssetAttempt)[]) {
+    if (key !== 'stages' && raw[key] !== record[key]) return
+  }
+  const stages = raw.stages
+  if (!stages || typeof stages !== 'object' || Array.isArray(stages)) return
+  if (
+    Object.keys(stages).length !== Object.keys(record.stages).length ||
+    Object.entries(stages).some(
+      ([key, at]) => record.stages[key as keyof AssetAttempt['stages']] !== at
+    )
+  )
+    return
+  return record
+}
+
 /** 读取未知存储封装；后续仍逐字段校验，避免类型断言接受任意记录。 */
 async function readStored(): Promise<Record<string, unknown>> {
   const value = (await browser.storage.local.get(STORAGE_KEY))[STORAGE_KEY]
@@ -36,12 +63,15 @@ async function readStored(): Promise<Record<string, unknown>> {
   if (
     stored.schema !== 1 ||
     !Array.isArray(stored.records) ||
-    stored.records.length > 192
+    stored.records.length > 192 ||
+    ['evictions', 'queueDrops', 'failures', 'conflicts'].some(
+      (key) => stored[key] !== count(stored[key])
+    )
   )
     throw new Error('Invalid attempt journal')
   const ids = new Set<string>()
   for (const row of stored.records) {
-    const record = cleanAttempt(row)
+    const record = storedAttempt(row)
     if (!record || ids.has(record.id))
       throw new Error('Invalid attempt journal')
     ids.add(record.id)

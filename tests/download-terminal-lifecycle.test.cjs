@@ -1407,3 +1407,53 @@ test('an invalid existing journal is preserved rather than replaced with empty e
   assert.equal((await journal.assetAttemptSummary()).unavailable, true)
   assert.equal(JSON.stringify(h.stored), before)
 })
+
+test('corrupt persisted fields and counters cannot be silently normalized during a later write', async () => {
+  const h = harness()
+  const { task, arg, id } = attempt(h)
+  await task.download(arg)
+  const journal = h.load('serviceWorker/AssetAttemptJournal.ts')
+  const record = h.evidence.packet(id)
+  await journal.persistAssetAttempt(record)
+  const valid = structuredClone(h.stored.ppbdAssetAttemptEvidenceV1)
+  for (const corrupt of [
+    (v) => {
+      v.records[0].status = -1
+    },
+    (v) => {
+      v.records[0].loaded = '7'
+    },
+    (v) => {
+      delete v.records[0].renewals
+    },
+    (v) => {
+      v.records[0].rare = 1
+    },
+    (v) => {
+      v.records[0].stages['fetch-response'] = 'invalid'
+    },
+    (v) => {
+      v.records[0].stages['unrecognized-stage'] = 1
+    },
+    (v) => {
+      v.records[0].unrecognizedField = 'preserve'
+    },
+    (v) => {
+      v.evictions = -1
+    },
+    (v) => {
+      v.queueDrops = '1'
+    },
+    (v) => {
+      delete v.failures
+    },
+  ]) {
+    const broken = structuredClone(valid)
+    corrupt(broken)
+    h.stored.ppbdAssetAttemptEvidenceV1 = broken
+    const before = JSON.stringify(h.stored)
+    assert.equal((await journal.persistAssetAttempt(record)).stored, false)
+    assert.equal((await journal.assetAttemptSummary()).unavailable, true)
+    assert.equal(JSON.stringify(h.stored), before)
+  }
+})
