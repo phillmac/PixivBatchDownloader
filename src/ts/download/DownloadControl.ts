@@ -16,6 +16,7 @@ import { lang } from '../Language'
 import { setSetting, settings } from '../setting/Settings'
 import { Download } from '../download/Download'
 import { downloadDiagnostics } from './DownloadDiagnostics'
+import { assetAttemptEvidence } from './AssetAttemptEvidence'
 import { downloadQueueSnapshot } from './DownloadDiagnosticSnapshot'
 import { progressBar } from './ProgressBar'
 import { downloadStates } from './DownloadStates'
@@ -803,6 +804,7 @@ class DownloadControl {
     // 复位这个任务的状态
     downloadStates.setState(task.index, -1)
     // 建立下载任务，再次下载它
+    if (data.diagnosticId) assetAttemptEvidence.saveRetry(data.diagnosticId)
     const started = this.createDownload(task.progressBarIndex)
     if (started && data.diagnosticId) {
       downloadDiagnostics.finish(data.diagnosticId, 'page-save-retry-started', {

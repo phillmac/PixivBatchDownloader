@@ -12,6 +12,11 @@ import browser from 'webextension-polyfill'
 import { Config } from '../Config'
 import { downloadWorkerDiagnostics } from './DownloadWorkerDiagnostics'
 import { diagnosticRecord } from '../download/DiagnosticSerialization'
+import {
+  attachAssetAttempt,
+  persistAssetAttempt,
+  assetAttemptSummary,
+} from './AssetAttemptJournal'
 
 // 当点击扩展图标时，显示/隐藏下载面板
 browser.action.onClicked.addListener(function (tab) {
@@ -532,6 +537,12 @@ browser.runtime.onMessage.addListener(async function (
   const settingPatch = handleSettingPatch(msg)
   if (settingPatch) return settingPatch
 
+  if (tabId !== undefined && msg && typeof msg === 'object' && 'msg' in msg) {
+    if (msg.msg === 'get_asset_attempt_evidence') return assetAttemptSummary()
+    if (msg.msg === 'record_asset_attempt_evidence' && 'record' in msg)
+      return persistAssetAttempt(msg.record)
+  }
+
   if (
     tabId !== undefined &&
     msg &&
@@ -589,6 +600,7 @@ browser.runtime.onMessage.addListener(async function (
 
   // 下载作品的文件
   if (msg.msg === 'save_work_file') {
+    attachAssetAttempt(tabId, msg.diagnosticId, msg.attemptEvidence)
     downloadWorkerDiagnostics.enter(
       tabId,
       msg.diagnosticId,

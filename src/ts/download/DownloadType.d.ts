@@ -1,4 +1,5 @@
 import { Result } from '../store/StoreType'
+import { AssetAttempt } from './AssetAttemptEvidence'
 
 export interface TaskList {
   [id: string]: {
@@ -30,6 +31,8 @@ export interface SendToBackEndData {
   id: string
   taskBatch: number
   diagnosticId?: string
+  /** 有界、无内容字段的尝试快照，仅用于诊断。 */
+  attemptEvidence?: AssetAttempt
   blob?: Blob
   /**blobURL 必定有值 */
   blobURL: string

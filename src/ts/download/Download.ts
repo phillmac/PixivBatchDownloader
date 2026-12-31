@@ -1,4 +1,5 @@
 import { assetRequestMetrics } from './AssetRequestMetrics'
+import { assetAttemptEvidence } from './AssetAttemptEvidence'
 import browser from 'webextension-polyfill'
 
 declare const JSZip: any
@@ -241,13 +242,21 @@ class Download {
     const controller = new AbortController()
     // 保存 catch 里的响应状态码
     let status = 0
+    let bodyComplete = false
+    let requestStage: 'lease' | 'fetch' | 'body' | 'downstream' = 'lease'
+    assetAttemptEvidence.begin(this.diagnosticId, url === result.original)
 
     try {
-      downloadDiagnostics.enter(this.diagnosticId, 'fetch-start', {
+      downloadDiagnostics.enter(this.diagnosticId, 'lease-wait', {
         fileName: _fileName,
       })
-      const lease = await GlobalDownloadLease.acquire(arg.id, () => this.cancel)
+      const lease = await GlobalDownloadLease.acquire(
+        arg.id,
+        () => this.cancel,
+        (stage) => assetAttemptEvidence.stage(this.diagnosticId, stage)
+      )
       if (!lease) {
+        assetAttemptEvidence.stage(this.diagnosticId, 'request-canceled')
         return
       }
 
@@ -258,12 +267,19 @@ class Download {
       const chunks: Uint8Array[] = []
 
       try {
+        downloadDiagnostics.enter(this.diagnosticId, 'fetch-start')
+        requestStage = 'fetch'
         const response = await assetRequestMetrics.fetch(
           url,
           controller.signal,
           this.retry > 0 || this.leaseLossRetry > 0,
           this.missingURL === url
         )
+        status = response.status
+        requestStage = 'downstream'
+        downloadDiagnostics.enter(this.diagnosticId, 'fetch-response', {
+          status,
+        })
         if (response.status === 429 || response.status === 503) {
           await lease.reportThrottle(response)
         }
@@ -285,7 +301,9 @@ class Download {
         })
 
         // 检查体积设置，如果检查不通过，会把 this.skip 设置成 true，从而中断下载
+        downloadDiagnostics.enter(this.diagnosticId, 'size-filter-start')
         const sizeCheck = await this.checkSize(result, total)
+        downloadDiagnostics.enter(this.diagnosticId, 'size-filter-complete')
         if (!sizeCheck) {
           // 当因为体积问题跳过下载时，直接把进度条拉满
           // 如果不把进度条拉满，用户看到这个文件的进度条只有一点点，就会以为下载卡住或出错了
@@ -293,6 +311,7 @@ class Download {
         }
 
         if (this.cancel) {
+          assetAttemptEvidence.stage(this.diagnosticId, 'request-canceled')
           controller.abort()
           return
         }
@@ -303,14 +322,25 @@ class Download {
 
         while (true) {
           if (this.cancel) {
+            assetAttemptEvidence.stage(this.diagnosticId, 'request-canceled')
             reader.cancel()
             return
           }
 
+          requestStage = 'body'
           const { done, value } = await reader.read()
+          assetAttemptEvidence.stage(
+            this.diagnosticId,
+            done ? 'body-eof' : 'body-progress',
+            {
+              loadedBytes: loaded + (value?.length || 0),
+              totalBytes: total,
+            }
+          )
           // Renew only when the stream makes progress. The forced EOF check also
           // fences out a tab that was suspended long enough for another tab to
           // reclaim the expired lease.
+          requestStage = 'lease'
           await lease.renew(done)
           if (done) break
 
@@ -329,6 +359,8 @@ class Download {
           loadedBytes: loaded,
           totalBytes: total,
         })
+        bodyComplete = true
+        requestStage = 'downstream'
       } finally {
         controller.abort()
         await lease.release()
@@ -376,12 +408,16 @@ class Download {
       // 在这里进行检查的主要原因：抓取时只会检查单图作品的颜色，不会检查多图作品的颜色。所以多图作品需要在这里进行检查。
       // 另一个原因：如果抓取时没有设置图片的颜色条件，下载时才设置颜色条件，那么就必须在这里进行检查。
       if (result.type === 0 || result.type === 1) {
+        downloadDiagnostics.enter(this.diagnosticId, 'filter-start')
         await this.checkColor(result, blobURL)
+        downloadDiagnostics.enter(this.diagnosticId, 'filter-complete')
       }
 
       // 从第二张图片开始，检查原图的实际宽高。如果宽高与抓取结果里的不同，则重新生成文件名
       if (result.index > 0) {
+        downloadDiagnostics.enter(this.diagnosticId, 'naming-start')
         const newFileName = await this.checkNamingRulePX(result, blobURL)
+        downloadDiagnostics.enter(this.diagnosticId, 'naming-complete')
         if (newFileName && newFileName !== _fileName) {
           _fileName = newFileName
           this.setProgressBar(newFileName, file.size, file.size)
@@ -398,15 +434,18 @@ class Download {
       file = null as any
     } catch (error) {
       if (this.cancel) {
+        assetAttemptEvidence.stage(this.diagnosticId, 'request-canceled')
         return
       }
 
       if (error instanceof DownloadThrottledError) {
+        assetAttemptEvidence.stage(this.diagnosticId, 'rate-limited')
         pauseForThrottle(error)
         return
       }
 
       if (error instanceof GlobalDownloadLeaseLostError) {
+        assetAttemptEvidence.stage(this.diagnosticId, 'lease-lost')
         this.leaseLossRetry++
         if (this.leaseLossRetry >= Config.retryMax) {
           console.error('Global download lease repeatedly lost:', error)
@@ -427,15 +466,18 @@ class Download {
           })
           return
         }
+        assetAttemptEvidence.retry(this.diagnosticId, 'lease-loss')
         return this.download(arg)
       }
 
       // AbortError 表示请求被主动中断，不需要重试
       if ((error as Error).name === 'AbortError') {
+        assetAttemptEvidence.stage(this.diagnosticId, 'request-canceled')
         return
       }
 
       console.error('Download error:', error)
+      assetAttemptEvidence.stage(this.diagnosticId, 'request-failed')
       downloadDiagnostics.enter(this.diagnosticId, 'download-error', {
         status,
         retry: this.retry,
@@ -477,6 +519,18 @@ class Download {
         }
       } else {
         // 开始重试
+        assetAttemptEvidence.retry(
+          this.diagnosticId,
+          requestStage === 'lease'
+            ? 'lease-failure'
+            : !status
+              ? 'fetch-failed'
+              : status < 200 || status >= 300
+                ? 'http-status'
+                : requestStage === 'body' && !bodyComplete
+                  ? 'incomplete-body'
+                  : 'downstream-error'
+        )
         return this.download(arg)
       }
     }
@@ -990,6 +1044,7 @@ class Download {
       id,
       taskBatch,
       diagnosticId: this.diagnosticId,
+      attemptEvidence: assetAttemptEvidence.packet(this.diagnosticId),
       blobURL,
       blob: Config.sendBlob ? blob : undefined,
       dataURL,
