@@ -1231,6 +1231,51 @@ test('durable rare attempts survive worker/document reload and normal-record evi
   )
 })
 
+for (const status of [429, 503]) {
+  test(`initial HTTP ${status} evidence survives routine traffic and worker reload`, async () => {
+    const h = harness()
+    h.journal = h.load('serviceWorker/AssetAttemptJournal.ts')
+    const { task, arg } = attempt(h)
+    let requests = 0
+    h.fetch = async () => {
+      requests++
+      return new Response(null, { status })
+    }
+    await task.download(arg)
+    await flush()
+    const record = h.evidence.packet(task.diagnosticId)
+    assert.equal(requests, 1)
+    assert.equal(task.retry + task.leaseLossRetry, 0)
+    assert.equal(h.sent.filter((m) => m.msg === 'save_work_file').length, 0)
+    assert.equal(record.status, status)
+    assert.equal(record.reason, 'initial-or-restored')
+    assert.equal(record.rare, true)
+    assert.ok(record.stages['rate-limited'] !== undefined)
+    assert.equal(record.stages['request-failed'], undefined)
+    assert.equal(record.stages['body-complete'], undefined)
+    await h.journal.persistAssetAttempt(record)
+    for (let i = 0; i < 90; i++) {
+      await h.journal.persistAssetAttempt({
+        ...record,
+        id: `fixture-document:${i}`,
+        status: 200,
+        rare: false,
+        stages: { 'body-complete': Date.now() },
+      })
+    }
+    const next = harness()
+    next.stored = structuredClone(h.stored)
+    const summary = await next
+      .load('serviceWorker/AssetAttemptJournal.ts')
+      .assetAttemptSummary()
+    assert.equal(summary.retained, 65)
+    assert.equal(summary.rare, 1)
+    assert.equal(summary.evictions, 26)
+    assert.equal(summary.stages['rate-limited'], 1)
+    assert.equal(summary.successfulResponses, 64)
+  })
+}
+
 test('late page snapshots cannot erase actual worker save completion', async () => {
   const h = harness()
   worker(h)

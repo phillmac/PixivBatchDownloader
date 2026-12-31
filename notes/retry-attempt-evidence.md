@@ -29,8 +29,9 @@ are separate observations. Fetch starts do not prove requests reached the server
 
 The page retains at most 256 task associations, 128 save-retry links, 32 queued
 snapshots and one in-flight diagnostic message. The worker has a 32-write budget,
-256 save associations, 64 routine records and 128 rare records. Routine traffic
-cannot evict rare records. Fixed field names, bounded identity strings and numeric
+256 save associations, 64 routine records and 128 rare records. Initial HTTP 429
+and 503 rate signals enter the rare pool even when no native retry is scheduled.
+Routine traffic cannot evict rare records. Fixed field names, bounded identity strings and numeric
 values bound each record; overflow and persistence failures are exposed. Late
 page snapshots merge phases without erasing native save outcomes. Contradictory
 immutable context or response status is counted as an evidence conflict.
@@ -53,10 +54,12 @@ and receipt/mover reconciliation. This diagnostic change does not replace them.
 Regression tests execute the actual Download, DownloadControl, lease, worker and
 history logic with offline I/O. They cover incomplete successful responses, lease
 loss, replacement instances after save failure, storage rejection, delayed history
-commit/abort, normal success, bounded retention, worker reload, conflicts and stale
-page updates. Build, package, CI and exact-head review remain deployment gates.
+commit/abort, normal success, bounded retention, rate-limit retention after routine
+traffic and worker reload, conflicts and stale page updates. Build, package, CI
+and exact-head review remain deployment gates.
 
-The combined candidate passed all 361 Node tests, TypeScript checks, Webpack
-and 46-file package/static parity in an isolated EU worktree with a 768 MiB
-memory limit and zero swap. Its 458-file source manifest was checked before
-execution. No production release or browser was changed.
+Validation uses an isolated EU worktree with a 768 MiB memory limit and zero
+swap, plus the extension CI workflow. The release evidence must bind the exact
+reviewed source, full Node results, TypeScript checks, Webpack output and package
+parity. A passing source candidate does not change the production release or
+authorize browser activity.

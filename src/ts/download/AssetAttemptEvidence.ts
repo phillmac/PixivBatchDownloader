@@ -263,6 +263,7 @@ class AssetAttemptEvidence {
       if (
         [
           'request-failed',
+          'rate-limited',
           'page-download-error',
           'browser-download-error',
           'history-failed',
