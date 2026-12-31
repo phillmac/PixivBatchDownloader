@@ -40,6 +40,7 @@ import { crawlLatestFewWorks } from './CrawlLatestFewWorks'
 import { autoMergeNovel } from '../download/AutoMergeNovel'
 import { showOneTimeMsg } from '../ShowOneTimeMsg'
 import { MergeNovel } from '../download/MergeNovel'
+import { DownloadThrottledError } from '../download/GlobalDownloadLease'
 import { ppdTask } from '../PPDTask'
 
 abstract class InitPageBase {
@@ -669,6 +670,12 @@ abstract class InitPageBase {
       }
     } catch (error: Error | any) {
       if (!ownsCrawl(generation)) return
+      if (error instanceof DownloadThrottledError) {
+        // 显式系列合并也必须停止，不能进入两秒网络重试。
+        states.stopCrawl = true
+        EVT.fire('stopCrawl')
+        return this.crawlFinished(generation)
+      }
       if (error?.status) {
         // 请求成功，但状态码不正常
         // 不重试

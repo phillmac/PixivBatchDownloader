@@ -4,7 +4,10 @@ import { lang } from '../Language'
 import { SendDownload } from './SendDownload'
 import { settings } from '../setting/Settings'
 import { Tools } from '../Tools'
-import { fetchGlobalDownloadBody } from './GlobalDownloadLease'
+import {
+  DownloadThrottledError,
+  fetchGlobalDownloadBody,
+} from './GlobalDownloadLease'
 
 class DownloadNovelCover {
   /**下载小说的封面图片 */
@@ -69,6 +72,8 @@ class DownloadNovelCover {
       }
       return download.data
     } catch (error: Error | any) {
+      // 限流必须交还合并流程处理，不能重试或把图片当成缺失。
+      if (error instanceof DownloadThrottledError) throw error
       retry++
       // console.log(retry, url)
       if (retry > this.retryMax) {

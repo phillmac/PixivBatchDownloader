@@ -38,6 +38,7 @@ SEED = """async options => {
 def main():
     attempts = collections.Counter()
     guest = False
+    throttle = False
 
     def route(r):
         url = r.request.url
@@ -54,7 +55,10 @@ def main():
         elif url.startswith("https://i.pximg.net/img-original/img/"):
             name = url.rsplit("/", 1)[1]
             attempts[name] += 1
-            if "/img/2025/" in url:
+            if throttle:
+                r.fulfill(status=429, headers={"access-control-allow-origin": "*",
+                          "access-control-expose-headers": "Retry-After", "Retry-After": "7200"}, body="busy")
+            elif "/img/2025/" in url:
                 r.fulfill(status=200, content_type="image/jpeg",
                           headers={"access-control-allow-origin": "*"}, body=b"offline-test-file")
             else:
@@ -256,6 +260,37 @@ def main():
                     assert checkpoint()["completed"] == 2203
                     assert attempts == {"12202_p0.jpg": 2}, attempts
                     print("PASS: signed-out misses cannot suppress a signed-in download")
+                    # Only one pending item remains. A rate signal must leave it pending.
+                    before = checkpoint()
+                    throttle = True
+                    attempts.clear()
+                    req.update(token=before["token"])
+                    req["batch"].update(queueIdentity=before["queueIdentity"], completed=2203, limit=1)
+                    async_command = "__PBD_AUTOMATION_COMMAND__("+json.dumps(req)+")"
+                    assert evaluate(async_command)["outcome"] == "accepted"
+                    for _ in range(50):
+                        paused = evaluate("__PBD_AUTOMATION_STATUS__()")
+                        if paused["phase"] == "PAUSED_RESUMABLE":
+                            break
+                        page.wait_for_timeout(200)
+                    assert paused["phase"] == "PAUSED_RESUMABLE"
+                    assert paused["controller"]["pauseReason"] == "rate-limited"
+                    assert paused["controller"]["remainingDownload"] == 1
+                    # A mid-batch pause cannot authorize an automatic restart.
+                    assert evaluate("__PBD_AUTOMATION_BATCH_CHECKPOINT__()") is None
+                    assert sum(attempts.values()) == 1
+                    wait = worker.evaluate("async()=> (await chrome.storage.local.get('ppbdMediaCooldown')).ppbdMediaCooldown.until-Date.now()")
+                    assert 7100000 < wait <= 7200000
+                    stats = evaluate("(async()=> (await __PBD_AUTOMATION_DOWNLOAD_DIAGNOSTICS__()).assetRequests['1440m'])()")
+                    assert stats["limited"] == 1 and stats["repeatMissing"] == 1
+                    contexts.clear()
+                    page.reload()
+                    page.wait_for_timeout(1500)
+                    isolated = next(c["id"] for c in reversed(contexts) if c["origin"].startswith("chrome-extension://"))
+                    restored = checkpoint()
+                    assert restored["bits"] == before["bits"] and restored["digest"] == before["digest"]
+                    assert restored["taskId"] == before["taskId"] and sum(attempts.values()) == 1
+                    print("PASS: rate signal preserves pending work and honours Retry-After")
                 assert not errors, errors
             finally:
                 ctx.close()

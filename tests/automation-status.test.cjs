@@ -2785,6 +2785,9 @@ function crawlHarness() {
   h.store.URLWhenCrawlStart = h.context.window.location.href
   modules['../store/SaveArtworkData'] = load('store/SaveArtworkData.ts')
   modules['../store/SaveNovelData'] = load('store/SaveNovelData.ts')
+  modules['../download/GlobalDownloadLease'] = load(
+    'download/GlobalDownloadLease.ts'
+  )
   const Base = load('crawl/InitPageBase.ts').InitPageBase
   modules['../crawl/InitPageBase'] = { InitPageBase: Base }
   const worker = new Base()

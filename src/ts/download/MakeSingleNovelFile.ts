@@ -47,6 +47,8 @@ class MakeSingleNovelFile {
     while (this.busy) {
       await Utils.sleep(50)
     }
+    // 在同一同步步骤领取槽位，避免多个等待者同时通过。
+    this.busy = true
     return
   }
 
@@ -56,44 +58,44 @@ class MakeSingleNovelFile {
     cancelled: () => boolean = () => false
   ) {
     await this.waitForIdle()
-    this.busy = true
+    try {
+      await this.downloadCover(
+        data.id,
+        data.title,
+        data.coverUrl,
+        filename,
+        cancelled
+      )
 
-    await this.downloadCover(
-      data.id,
-      data.title,
-      data.coverUrl,
-      filename,
-      cancelled
-    )
+      let content = await replaceNovelWords.replace(data.seriesId, data.content)
 
-    let content = await replaceNovelWords.replace(data.seriesId, data.content)
+      // 下载小说里的内嵌图片
+      await downloadNovelEmbeddedImage.TXT(
+        data.id,
+        data.title,
+        content,
+        data.embeddedImages,
+        filename,
+        'single novel'
+      )
 
-    // 下载小说里的内嵌图片
-    await downloadNovelEmbeddedImage.TXT(
-      data.id,
-      data.title,
-      content,
-      data.embeddedImages,
-      filename,
-      'single novel'
-    )
+      // 添加元数据
+      if (settings.saveNovelMeta) {
+        content =
+          this.makeMeta(data) +
+          `----- ${lang.transl('_下面是正文')} -----\n\n` +
+          content
+      }
 
-    this.busy = false
+      // 替换换行标签，移除 html 标签
+      content = content.replace(/<br \/>/g, '\n').replace(/<\/?.+?>/g, '')
 
-    // 添加元数据
-    if (settings.saveNovelMeta) {
-      content =
-        this.makeMeta(data) +
-        `----- ${lang.transl('_下面是正文')} -----\n\n` +
-        content
+      return new Blob([content], {
+        type: 'text/plain',
+      })
+    } finally {
+      this.busy = false
     }
-
-    // 替换换行标签，移除 html 标签
-    content = content.replace(/<br \/>/g, '\n').replace(/<\/?.+?>/g, '')
-
-    return new Blob([content], {
-      type: 'text/plain',
-    })
   }
 
   public async makeEPUB(
@@ -102,98 +104,98 @@ class MakeSingleNovelFile {
     cancelled: () => boolean = () => false
   ): Promise<Blob> {
     await this.waitForIdle()
-    this.busy = true
-
-    await this.downloadCover(
-      data.id,
-      data.title,
-      data.coverUrl,
-      filename,
-      cancelled
-    )
-
-    let content = await replaceNovelWords.replace(data.seriesId, data.content)
-
-    // 添加元数据
-    if (settings.saveNovelMeta) {
-      content =
-        this.makeMeta(data) +
-        `----- ${lang.transl('_下面是正文')} -----\n\n` +
-        content
-    }
-
-    // 统一替换添加 <p> 与 </p>， 以对应 EPUB 文本的惯例
-    content = Tools.replaceEPUBTextWithP(content)
-
-    const userName = Tools.replaceEPUBText(
-      Utils.replaceUnsafeStr(data.userName)
-    )
-    const title = Tools.replaceEPUBTitle(Utils.replaceUnsafeStr(data.title))
-    const novelURL = `https://www.pixiv.net/novel/show.php?id=${data.id}`
-
-    // 开始生成 EPUB 文件
-    const jepub = new jEpub()
-    const date = DateFormat.format(data.createDate, settings.dateFormat)
-    jepub.init({
-      i18n: lang.type,
-      // 对 EPUB 左侧的一些文字进行本地化
-      i18n_config: {
-        code: lang.type,
-        cover: 'Cover',
-        toc: lang.transl('_目录'),
-        info: lang.transl('_Information'),
-        note: 'Notes',
-      },
-      title: title,
-      author: userName,
-      publisher: novelURL,
-      // description 的内容会被添加到 book.opf 的 <dc:description> 标签对中
-      // 有的小说简介里含有 & 符号，需要转换成别的字符，否则会导致阅读器解析时出错
-      // 如 https://www.pixiv.net/novel/show.php?id=22260000
-      tags: data.tags || [],
-      //使用新的function统一替换添加<p>与</p>， 以对应EPUB文本惯例
-      description:
-        `<p>${date}</p>` + Tools.replaceEPUBTextWithP(data.description),
-    })
-
-    jepub.uuid(novelURL)
-    jepub.date(new Date(data.createDate))
-
-    if (settings.downloadNovelCoverImage && data.coverUrl) {
-      const cover = await downloadNovelCover.getCover(
+    try {
+      await this.downloadCover(
+        data.id,
+        data.title,
         data.coverUrl,
-        'arrayBuffer',
+        filename,
         cancelled
       )
-      if (cover) {
-        jepub.cover(Config.isFirefox ? Utils.copyArrayBuffer(cover) : cover)
+
+      let content = await replaceNovelWords.replace(data.seriesId, data.content)
+
+      // 添加元数据
+      if (settings.saveNovelMeta) {
+        content =
+          this.makeMeta(data) +
+          `----- ${lang.transl('_下面是正文')} -----\n\n` +
+          content
       }
+
+      // 统一替换添加 <p> 与 </p>， 以对应 EPUB 文本的惯例
+      content = Tools.replaceEPUBTextWithP(content)
+
+      const userName = Tools.replaceEPUBText(
+        Utils.replaceUnsafeStr(data.userName)
+      )
+      const title = Tools.replaceEPUBTitle(Utils.replaceUnsafeStr(data.title))
+      const novelURL = `https://www.pixiv.net/novel/show.php?id=${data.id}`
+
+      // 开始生成 EPUB 文件
+      const jepub = new jEpub()
+      const date = DateFormat.format(data.createDate, settings.dateFormat)
+      jepub.init({
+        i18n: lang.type,
+        // 对 EPUB 左侧的一些文字进行本地化
+        i18n_config: {
+          code: lang.type,
+          cover: 'Cover',
+          toc: lang.transl('_目录'),
+          info: lang.transl('_Information'),
+          note: 'Notes',
+        },
+        title: title,
+        author: userName,
+        publisher: novelURL,
+        // description 的内容会被添加到 book.opf 的 <dc:description> 标签对中
+        // 有的小说简介里含有 & 符号，需要转换成别的字符，否则会导致阅读器解析时出错
+        // 如 https://www.pixiv.net/novel/show.php?id=22260000
+        tags: data.tags || [],
+        //使用新的function统一替换添加<p>与</p>， 以对应EPUB文本惯例
+        description:
+          `<p>${date}</p>` + Tools.replaceEPUBTextWithP(data.description),
+      })
+
+      jepub.uuid(novelURL)
+      jepub.date(new Date(data.createDate))
+
+      if (settings.downloadNovelCoverImage && data.coverUrl) {
+        const cover = await downloadNovelCover.getCover(
+          data.coverUrl,
+          'arrayBuffer',
+          cancelled
+        )
+        if (cover) {
+          jepub.cover(Config.isFirefox ? Utils.copyArrayBuffer(cover) : cover)
+        }
+      }
+
+      const novelId = data.id
+
+      // 下载小说里的内嵌图片
+      const value = await downloadNovelEmbeddedImage.EPUB(
+        novelId,
+        data.title,
+        content,
+        data.embeddedImages,
+        jepub,
+        'single novel'
+      )
+
+      // 添加正文，这会在 EPUB 里生成一个新的章节
+      // 实际上会生成对应的 html 文件，如 OEBPS/page-0.html
+      content = value.content
+      jepub.add(title, content)
+
+      const blob = await jepub.generate('blob', (metadata: any) => {
+        // console.log('progression: ' + metadata.percent.toFixed(2) + ' %');
+        // if (metadata.currentFile) console.log('current file = ' + metadata.currentFile);
+      })
+      return blob
+    } finally {
+      this.busy = false
     }
-
-    const novelId = data.id
-
-    // 下载小说里的内嵌图片
-    const value = await downloadNovelEmbeddedImage.EPUB(
-      novelId,
-      data.title,
-      content,
-      data.embeddedImages,
-      jepub,
-      'single novel'
-    )
-
-    this.busy = false
-
-    // 添加正文，这会在 EPUB 里生成一个新的章节
-    // 实际上会生成对应的 html 文件，如 OEBPS/page-0.html
-    content = value.content
-    jepub.add(title, content)
-
-    const blob = await jepub.generate('blob', (metadata: any) => {
-      // console.log('progression: ' + metadata.percent.toFixed(2) + ' %');
-      // if (metadata.currentFile) console.log('current file = ' + metadata.currentFile);
-    })
-    return blob
   }
 
   /** 生成 meta 数据，每条数据之间有两个换行 \n，结尾也有两个换行 \n */
