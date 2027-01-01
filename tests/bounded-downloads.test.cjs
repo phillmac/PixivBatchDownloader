@@ -80,9 +80,10 @@ test('negative records require a precise account, page, host and file version', 
 test('a batch must wait for download history commit and a failed transaction blocks restart', async () => {
   let tx, saved
   const db = {
-    transaction: (name, mode) => {
+    transaction: (name, mode, options) => {
       assert.equal(name, 'record1')
       assert.equal(mode, 'readwrite')
+      assert.equal(options.durability, 'strict')
       tx = {
         objectStore: () => ({
           put: (r) => {

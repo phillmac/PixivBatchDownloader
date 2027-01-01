@@ -1,0 +1,32 @@
+# Native completion barrier
+
+The native controller previously fired `downloadSuccess` and immediately advanced
+the bitmap while history, metadata and description listeners were still writing.
+The final item could therefore trigger `downloadComplete` and native task cleanup
+before these operations settled.
+
+The controller now owns one asynchronous completion per active slot. It waits for
+the existing metadata and description producers and the actual history transaction,
+checks the same task, queue, position, bitmap and asset-version fields again, then
+emits success and advances. Failed settlement retains the incomplete slot and
+pauses intake. A duplicate result cannot restart the failed operation or satisfy a
+second position. A replaced task, changed version or stopped queue cannot advance.
+
+Auxiliary producers use the exact result supplied by the controller. Concurrent
+pages share a pending submission for the same work version; a failed submission
+does not enter the completed cache. Metadata awaits both selected formats. The
+existing ordinary auxiliary sender now propagates message submission failures.
+
+This is a native integration step, not proof of safe local custody. The legacy
+worker's auxiliary message reply is not browser completion or a host seal. Native
+original and auxiliary producers still need to use the reviewed custody protocol,
+with exact per-position saved/skipped/unresolved outcomes, durable retry recovery,
+host seals, bounded journal retirement and final checkpoint recovery. The ordinary
+overwrite path and current pending-file protections must not be relaxed or deployed
+as an unattended policy on the strength of this barrier alone.
+
+Regression tests execute the actual controller, completion routine, auxiliary
+producers and history transaction methods with delayed I/O. They cover the final
+item, failures at each stage, concurrent duplicate results, same-count queue
+replacement, changed versions, stopped tasks and stale bitmap ownership. They use
+synthetic data in the separate bounded development environment.

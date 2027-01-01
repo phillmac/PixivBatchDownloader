@@ -1,6 +1,5 @@
 import { EVT } from '../EVT'
 import { store } from '../store/Store'
-import { DonwloadSuccessData, SendToBackEndData } from './DownloadType'
 import { fileName } from '../FileName'
 import { Result } from '../store/StoreType'
 import { settings } from '../setting/Settings'
@@ -18,20 +17,17 @@ class SaveWorkDescription {
     this.bindEvents()
   }
 
-  private savedIds: number[] = []
+  /** 仅在当前队列保留已提交的作品版本；多个页面共享同一副产物。 */
+  private savedIds = new Set<string>()
+  /** 同一作品的并发页面等待同一个保存承诺，不启动第二份副产物。 */
+  private pending = new Map<string, Promise<boolean | void>>()
   private hasLinkRegexp = /https?:\/\//
 
   private bindEvents() {
-    // 当有作品文件下载成功时，保存其元数据
-    window.addEventListener(EVT.list.downloadSuccess, (ev: CustomEventInit) => {
-      const successData = ev.detail.data as DonwloadSuccessData
-      this.saveOne(Number.parseInt(successData.id))
-    })
-
     // 当开始新的抓取时，清空保存的 id 列表
-    window.addEventListener(EVT.list.crawlStart, () => {
-      this.savedIds = []
-    })
+    for (const event of [EVT.list.crawlStart, EVT.list.downloadComplete]) {
+      window.addEventListener(event, () => this.savedIds.clear())
+    }
 
     window.addEventListener(EVT.list.crawlComplete, async () => {
       await Utils.sleep(50)
@@ -65,26 +61,36 @@ class SaveWorkDescription {
     }
   }
 
-  /**保存单个作品的简介 */
-  private async saveOne(id: number) {
+  /** 原生控制器等待副产物提交；失败不登记完成，后续恢复保留明确的未完成位置。 */
+  public async saveFor(data: Result, check: () => void) {
+    check()
+    const key = JSON.stringify([
+      data.idNum,
+      data.uploadDate,
+      data.original.substring(0, data.original.lastIndexOf('/')),
+    ])
+    if (this.savedIds.has(key)) return
+    let pending = this.pending.get(key)
+    if (!pending) {
+      pending = this.saveOne(data, check)
+      this.pending.set(key, pending)
+    }
+    try {
+      const submitted = await pending
+      check()
+      if (submitted) this.savedIds.add(key)
+    } finally {
+      if (this.pending.get(key) === pending) this.pending.delete(key)
+    }
+  }
+
+  /** 使用控制器传入的确切作品版本，不从可能已替换的队列重新查找。 */
+  private async saveOne(data: Result, check: () => void) {
     if (!settings.saveWorkDescription || !settings.saveEachDescription) {
       return
     }
 
     if (this.allWorkTypeUnchecked()) {
-      return
-    }
-
-    if (this.savedIds.includes(id)) {
-      return
-    }
-
-    // 查找这个作品的数据
-    const dataSource =
-      store.resultMeta.length > 0 ? store.resultMeta : store.result
-    const data = dataSource.find((val) => val.idNum === id)
-    if (data === undefined) {
-      console.error(`Not find ${id} in result`)
       return
     }
 
@@ -112,9 +118,11 @@ class SaveWorkDescription {
     await SendDownload.noReply(
       blob,
       fileName,
-      Tools.chooseDownloadMethod(!settings.rememberTheLastSaveLocation)
+      Tools.chooseDownloadMethod(!settings.rememberTheLastSaveLocation),
+      undefined,
+      check
     )
-    this.savedIds.push(id)
+    return true
   }
 
   /**抓取完毕后，把所有简介汇总到一个文件里 */
@@ -278,4 +286,5 @@ class SaveWorkDescription {
   }
 }
 
-new SaveWorkDescription()
+/** 由原生完成屏障调用；其余抓取事件仍使用同一实例。 */
+export const saveWorkDescription = new SaveWorkDescription()

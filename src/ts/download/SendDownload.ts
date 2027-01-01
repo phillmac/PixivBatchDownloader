@@ -13,13 +13,16 @@ class SendDownload {
    *
    * 提示：如果这个文件是某个抓取结果的附带文件，则应该根据 settings.rememberTheLastSaveLocation 来决定使用哪种下载方式。
    * @param conflictAction downloads API 遇到同名文件时的处理方式。如果未指定，后台脚本默认会使用 overwrite
+   * @param check 附属保存的所有权检查；异步转换完成后必须仍属于原任务。
    */
   static async noReply(
     blob: Blob,
     name: string,
     downloadMethod: 'downloadsAPI' | 'anchorDownload',
-    conflictAction?: 'uniquify' | 'overwrite' | 'prompt'
+    conflictAction?: 'uniquify' | 'overwrite' | 'prompt',
+    check: () => void = () => {}
   ) {
+    check()
     const blobURL = URL.createObjectURL(blob)
 
     // 如果需要使用 a.download 来下载文件
@@ -44,7 +47,9 @@ class SendDownload {
         dataURL,
         conflictAction,
       }
-      browser.runtime.sendMessage(sendData)
+      check()
+      // 这里只等待旧 worker 的消息提交，不声称浏览器完成或主机封存。
+      await browser.runtime.sendMessage(sendData)
     }
   }
 }

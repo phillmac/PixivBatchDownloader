@@ -1,4 +1,9 @@
-import { registerAutomationDownload } from './AutomationCommandBindings'
+import {
+  registerAutomationDownload,
+  getAutomationQueueIdentity,
+} from './AutomationCommandBindings'
+import { assetVersionFields } from './AssetVersion'
+import { completeDownload } from './DownloadCompletion'
 import { managedCrawlBlocksDownload } from './ManagedCrawlAutomation'
 import browser from 'webextension-polyfill'
 import { EVT } from '../EVT'
@@ -192,6 +197,12 @@ class DownloadControl {
     window.addEventListener(EVT.list.skipDownload, (ev: CustomEventInit) => {
       // 跳过下载的文件不会触发 downloadSuccess 事件
       const data = ev.detail.data as DonwloadSkipData
+      const task = this.taskList[data.id]
+      if (task?.completion && task.diagnosticId === data.diagnosticId) {
+        task.completion = 'failed'
+        this.pauseDownload('native-completion-failed')
+        return
+      }
       const advanced = this.downloadOrSkipAFile(data)
       if (advanced && data.diagnosticId) {
         downloadDiagnostics.finish(data.diagnosticId, 'skipped', {
@@ -262,6 +273,11 @@ class DownloadControl {
           if (msg.data?.blobURLFront) URL.revokeObjectURL(msg.data.blobURLFront)
           return
         }
+        if (msg.msg === 'download_err' && task.completion) {
+          task.completion = 'failed'
+          this.pauseDownload('native-completion-failed')
+          return
+        }
       }
       if (msg.data?.uuid) {
         log.log(lang.transl('_uuid'), 'filenameUUID')
@@ -288,32 +304,7 @@ class DownloadControl {
 
       // 文件下载成功
       if (msg.msg === 'downloaded') {
-        try {
-          if (msg.data.diagnosticId) {
-            downloadDiagnostics.enter(
-              msg.data.diagnosticId,
-              'page-download-result-received',
-              { browserDownloadId: msg.data.browserDownloadId }
-            )
-          }
-          URL.revokeObjectURL(msg.data.blobURLFront)
-
-          // 发送下载成功的事件
-          EVT.fire('downloadSuccess', msg.data)
-
-          const advanced = this.downloadOrSkipAFile(msg.data)
-          if (advanced && msg.data.diagnosticId) {
-            downloadDiagnostics.finish(
-              msg.data.diagnosticId,
-              'page-download-complete',
-              { browserDownloadId: msg.data.browserDownloadId }
-            )
-          }
-        } catch (error) {
-          // 捕获此分支内的异常，避免事件监听器或推进逻辑的错误导致任务卡住却没有提示
-          console.error('downloaded 分支执行出错', error)
-        }
-        // console.log('downloaded', msg.data.id )
+        void this.completeSavedFile(msg.data)
       } else if (msg.msg === 'download_err') {
         if (msg.data.diagnosticId) {
           downloadDiagnostics.enter(
@@ -814,9 +805,69 @@ class DownloadControl {
     return started
   }
 
-  private downloadOrSkipAFile(data: DonwloadSuccessData | DonwloadSkipData) {
+  /** 先结算副产物和历史，再派发成功和修改位图；失败保留当前任务且不自动重试。 */
+  private async completeSavedFile(data: DonwloadSuccessData) {
+    const task = this.taskList[data.id]
+    if (
+      !task ||
+      task.completion ||
+      (task.diagnosticId && task.diagnosticId !== data.diagnosticId)
+    )
+      return
+    task.completion = 'pending'
+    try {
+      const result = store.result[task.index]
+      if (!result || result.id !== data.id)
+        throw new Error('Download completion position changed')
+      const queue = getAutomationQueueIdentity()
+      const version = JSON.stringify(assetVersionFields(result))
+      const current = () =>
+        !this.stop &&
+        task.completion === 'pending' &&
+        this.taskList[data.id] === task &&
+        store.result[task.index] === result &&
+        getAutomationQueueIdentity() === queue &&
+        JSON.stringify(assetVersionFields(result)) === version &&
+        downloadStates.states[task.index] === 0 &&
+        this.pauseReason !== 'native-completion-failed'
+      if (data.diagnosticId)
+        downloadDiagnostics.enter(
+          data.diagnosticId,
+          'page-download-result-received',
+          {
+            browserDownloadId: data.browserDownloadId,
+          }
+        )
+      URL.revokeObjectURL(data.blobURLFront)
+      await completeDownload(result, data, current)
+      if (!current()) throw new Error('Download completion ownership changed')
+      EVT.fire('downloadSuccess', data)
+      if (!current() || !this.downloadOrSkipAFile(data, true))
+        throw new Error('Download completion advancement rejected')
+      if (data.diagnosticId)
+        downloadDiagnostics.finish(
+          data.diagnosticId,
+          'page-download-complete',
+          {
+            browserDownloadId: data.browserDownloadId,
+          }
+        )
+    } catch (error) {
+      task.completion = 'failed'
+      console.error('原生下载完成结算失败，保留未完成位置', error)
+      this.pauseDownload('native-completion-failed')
+    }
+  }
+
+  /** 在所有完成屏障结束后修改原生位图；跳过仍保留其独立结果事件。 */
+  private downloadOrSkipAFile(
+    data: DonwloadSuccessData | DonwloadSkipData,
+    settled = false
+  ) {
     const task = this.taskList[data.id]
     if (!task || (task.diagnosticId && task.diagnosticId !== data.diagnosticId))
+      return false
+    if (task.completion && (!settled || task.completion !== 'pending'))
       return false
     try {
       // 更改这个任务状态为“已完成”

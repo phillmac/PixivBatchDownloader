@@ -1,6 +1,4 @@
-import { EVT } from '../EVT'
 import { settings } from '../setting/Settings'
-import { DonwloadSuccessData } from './DownloadType'
 import { IndexedDB } from '../utils/IndexedDB'
 import { store } from '../store/Store'
 import { fileName } from '../FileName'
@@ -55,7 +53,6 @@ class DownloadRecord {
 
   private async init() {
     await this.initDB()
-    this.bindEvents()
   }
 
   // 初始化数据库，获取数据库对象
@@ -71,23 +68,6 @@ class DownloadRecord {
     }
 
     return this.IDB.open(this.DBName, this.DBVer, onUpdate)
-  }
-
-  private bindEvents() {
-    // 当有文件下载完成时，存储这个任务的记录
-    window.addEventListener(EVT.list.downloadSuccess, (ev: CustomEventInit) => {
-      const successData = ev.detail.data as DonwloadSuccessData
-      // console.log(successData)
-      // 如果文件名异常，不保存这个下载记录，以便用户之后重新下载这个文件
-      if (successData.uuid) {
-        return
-      }
-
-      // 所以下载器在保存和判断重复文件时，使用的都是 filename.createFileName() 生成的文件名
-      // 即使文件名在实际下载流程中被修改，也不会影响这里保存的文件名，所以不会影响检测重复文件的功能。
-      const result = store.findResult(successData.id)
-      result && this.addRecordFromResult(result, successData.diagnosticId)
-    })
   }
 
   // 当要查找或存储一个 id 时，返回它所对应的 storeName
@@ -135,12 +115,21 @@ class DownloadRecord {
   /** 传入一个 Result 对象，添加它的下载记录 */
   private async addRecordFromResult(result: Result, diagnosticId?: string) {
     try {
+      await this.commitResult(result, diagnosticId)
+    } catch (error) {
+      console.error('Download record write failed', error)
+    }
+  }
+
+  /** 完成屏障必须观察提交失败，不能把日志记录当作持久化成功。 */
+  public async commitResult(result: Result, diagnosticId?: string) {
+    try {
       await this.addRecordFromRecord(this.createRecord(result))
       assetAttemptEvidence.stage(diagnosticId, 'history-committed')
     } catch (error) {
       assetAttemptEvidence.stage(diagnosticId, 'history-failed')
       this.writeFailed = true
-      console.error('Download record write failed', error)
+      throw error
     }
   }
 
@@ -151,9 +140,12 @@ class DownloadRecord {
       await this.dbReady
       const name = this.getStoreName(record.id)
       await new Promise<void>((resolve, reject) => {
-        const tx = this.IDB.db!.transaction(name, 'readwrite')
+        const tx = this.IDB.db!.transaction(name, 'readwrite', {
+          durability: 'strict',
+        })
         tx.oncomplete = () => resolve()
-        tx.onabort = () => reject(tx.error)
+        tx.onabort = () =>
+          reject(tx.error || new Error('History commit aborted'))
         tx.objectStore(name).put(record)
       })
     } catch (error) {

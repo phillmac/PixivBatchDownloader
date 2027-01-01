@@ -5,6 +5,7 @@ import { downloadRecord } from './DownloadRecord'
 import { resume } from './Resume'
 import { store } from '../store/Store'
 import { settings } from '../setting/Settings'
+import { assetVersionFields } from './AssetVersion'
 
 /** 用固定大小分块生成有序文件、账号及版本指纹，避免创建整份结果的 JSON 副本。 */
 async function batchDigest(account: string) {
@@ -22,18 +23,7 @@ async function batchDigest(account: string) {
   for (let i = 0; i < rows.length; i += 1000) {
     parts.push(
       await hash(
-        JSON.stringify(
-          rows
-            .slice(i, i + 1000)
-            .map((r) => [
-              r.id,
-              r.type,
-              r.original,
-              r[settings.imageSize],
-              r.ext,
-              r.uploadDate,
-            ])
-        )
+        JSON.stringify(rows.slice(i, i + 1000).map(assetVersionFields))
       )
     )
   }
