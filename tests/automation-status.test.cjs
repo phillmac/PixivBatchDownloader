@@ -1307,6 +1307,7 @@ test('Resume status lookup skips IndexedDB when Resume is disabled off Pixiv', a
     if (name === './QueueOutcomeProtocol')
       return { boundaryLimits: { positions: 10000 } }
     if (name === './CustodyProtocol') return {}
+    if (name === './NativeTaskRetirement') return {}
     if (name === '../utils/IndexedDB') return { IndexedDB }
     if (name === '../utils/Utils') return { Utils: { isPixiv: () => false } }
     if (name === '../Toast') return { toast: {} }
@@ -1570,6 +1571,12 @@ function createResumeHarness(options = {}) {
       }
     if (name === './QueueOutcomeProtocol')
       return { boundaryLimits: { positions: 10000 } }
+    if (name === './NativeTaskRetirement')
+      return {
+        nativeTaskRetirement() {
+          throw new Error('retirement requires the actual storage fixture')
+        },
+      }
     if (name === './CustodyProtocol')
       return {
         requireCustody: (ok, reason) => {
