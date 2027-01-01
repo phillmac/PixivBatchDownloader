@@ -41,6 +41,7 @@ interface SaveSnapshot {
   date: Date
   generation: number
   sharedGeneration: number
+  writeRevision: number
 }
 
 interface PendingSaveRequest {
@@ -87,6 +88,10 @@ class Resume {
   private needPutStates = false // 指示是否需要更新存储的下载状态
   /** 当前活动持久化任务的元数据；清除/切换所有权时必须同步失效。 */
   private currentMeta: TaskMeta | null = null
+  /** 托管结果发生替换时同步封锁位图写入，直到精确快照重新取得所有权。 */
+  private managedStateWritesBlocked = false
+  /** 异步精确核对不能为后来替换的队列重新开放旧任务的位图写入。 */
+  private managedWriteRevision = 0
   /** 每次恢复尝试递增；用于阻止旧 SPA 路由的异步恢复落地。 */
   private restoreGeneration = 0
   /** Tombstones deleted task ids so async reads issued before deletion cannot reclaim ownership. */
@@ -171,6 +176,7 @@ class Resume {
   /** 只在批次边界读取整份状态。事务提交后逐项比对，不能只相信完成数。 */
   public async committedStates(id: number) {
     await this.ready
+    if (this.managedStateWritesBlocked) return null
     const [meta, saved] = (await this.IDB.getMany([
       { storeName: this.metaName, key: id },
       { storeName: this.statesName, key: id },
@@ -287,7 +293,10 @@ class Resume {
     for (const ev of evs) {
       window.addEventListener(ev, async () => {
         // 抓取中不保存部分队列；完成后和导入后的空闲编辑仍可续传。
-        if (ev === EVT.list.resultChange && states.busy) return
+        if (ev === EVT.list.resultChange && states.busy) {
+          if (this.fenceManagedStateWrites()) EVT.fire('requestPauseDownload')
+          return
+        }
         void this.saveData(store.URLWhenCrawlStart || this.getURL()).catch(
           (error: unknown) => {
             console.error('原生断点保存失败，保留现有任务', error)
@@ -389,6 +398,7 @@ class Resume {
 
     this.taskId = meta.id
     this.currentMeta = meta
+    this.managedStateWritesBlocked = false
     store.crawlCompleteTime = meta.date
     store.URLWhenCrawlStart = this.normalizeURL(
       meta.URLWhenCrawlStart || restoreUrl
@@ -403,7 +413,19 @@ class Resume {
   /** 指示保存队列当前是否有一个快照正在写入 IndexedDB。 */
   private saveDataDraining = false
 
+  /** 在首次异步读取之前撤回托管位图写许可；拒绝替换不会恢复这个许可。 */
+  private fenceManagedStateWrites() {
+    if (this.legacyCleanupAllowed()) return false
+    this.managedStateWritesBlocked = true
+    this.managedWriteRevision++
+    this.restoreGeneration++
+    this.restorePending = false
+    return true
+  }
+
+  /** 替换核对期间不能让定时器把新队列的位图写入旧任务。 */
   private async saveData(url = this.getURL()) {
+    this.fenceManagedStateWrites()
     const normalizedUrl = this.normalizeURL(url)
     const generation = this.persistenceGeneration
     const sharedGeneration = await this.getSharedGeneration()
@@ -455,6 +477,7 @@ class Resume {
             date: new Date(store.crawlCompleteTime),
             generation: request.generation,
             sharedGeneration: request.sharedGeneration,
+            writeRevision: this.managedWriteRevision,
           }
           await this.saveDataInner(snapshot)
           request.waiters.forEach(({ resolve }) => resolve())
@@ -487,10 +510,12 @@ class Resume {
         )
         if (
           snapshot.generation === this.persistenceGeneration &&
+          snapshot.writeRevision === this.managedWriteRevision &&
           this.getURL() === snapshot.url
         ) {
           this.taskId = taskData.id
           this.currentMeta = taskData
+          this.managedStateWritesBlocked = false
         }
         return
       }
@@ -543,10 +568,12 @@ class Resume {
     // 仅当页面仍属于这份队列时，把后续下载进度 checkpoint 的所有权交给它。
     if (
       this.normalizeURL(store.URLWhenCrawlStart || this.getURL()) ===
-      snapshot.URLWhenCrawlStart
+        snapshot.URLWhenCrawlStart &&
+      snapshot.writeRevision === this.managedWriteRevision
     ) {
       this.taskId = taskId
       this.currentMeta = metaData
+      this.managedStateWritesBlocked = false
     }
 
     log.success(lang.transl('_已保存抓取结果'), 'saveCrawlResult')
@@ -675,7 +702,11 @@ class Resume {
       }
       if (this.needPutStates) {
         // 初次保存尚未提交时没有有效所有权；保留标记，等 currentMeta 建立后再写最新状态。
-        if (!this.currentMeta || this.currentMeta.id !== this.taskId) {
+        if (
+          this.managedStateWritesBlocked ||
+          !this.currentMeta ||
+          this.currentMeta.id !== this.taskId
+        ) {
           return
         }
         const statesData = {

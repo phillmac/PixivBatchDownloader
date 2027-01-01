@@ -1791,6 +1791,83 @@ test('identical managed result events keep the task id; same-count membership, v
   }
 })
 
+test('rejected managed replacements fence periodic bitmap writes before and after asynchronous validation', async () => {
+  for (const change of ['remove', 'membership', 'version', 'bitmap']) {
+    const h = retainedResumeHarness()
+    await h.resume.ready
+    await h.resume.saveData(h.url)
+    await h.resume.clearData('downloadStop')
+    const meta = structuredClone(h.metaByUrl.get(h.url))
+    const states = structuredClone(h.statesById.get(101))
+    const data = structuredClone(h.dataById.get(1010))
+    h.store.result = structuredClone(h.results)
+    if (change === 'remove') h.store.result.pop()
+    if (change === 'membership') h.store.result.reverse()
+    if (change === 'version') h.store.result[0].original = 'changed'
+    h.downloadStates.states = change === 'remove' ? [-1] : [-1, 1]
+    const pending = h.resume.saveData(h.url)
+    // A tick can arrive while the first metadata read is still pending.
+    for (const tick of h.intervalCallbacks) tick()
+    await assert.rejects(pending, /explicit retirement/)
+    h.fire('downloadPositionSettled')
+    for (const tick of h.intervalCallbacks) tick()
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(await h.resume.committedStates(101), null)
+    assert.deepEqual(structuredClone(h.metaByUrl.get(h.url)), meta)
+    assert.deepEqual(structuredClone(h.statesById.get(101)), states)
+    assert.deepEqual(structuredClone(h.dataById.get(1010)), data)
+    assert.equal(h.putManyCalls.length, 0)
+  }
+})
+
+test('a delayed identical snapshot cannot reopen writes after a newer managed queue change', async () => {
+  const h = retainedResumeHarness()
+  await h.resume.ready
+  await h.resume.saveData(h.url)
+  const original = h.resume.sameSavedSnapshot.bind(h.resume)
+  let entered, release
+  const waiting = new Promise((resolve) => {
+    entered = resolve
+  })
+  h.resume.sameSavedSnapshot = async (...args) => {
+    const matches = await original(...args)
+    entered()
+    await new Promise((resolve) => {
+      release = resolve
+    })
+    return matches
+  }
+  const first = h.resume.saveData(h.url)
+  await waiting
+  h.store.result = structuredClone(h.results).reverse()
+  h.downloadStates.states = [-1, 1]
+  h.states.busy = true
+  h.fire('resultChange')
+  h.resume.needPutStates = true
+  release()
+  await first
+  for (const tick of h.intervalCallbacks) tick()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(h.resume.managedStateWritesBlocked, true)
+  assert.ok(h.fired.includes('requestPauseDownload'))
+  assert.deepEqual(h.statesById.get(101).states, [1, -1])
+  assert.deepEqual(h.dataById.get(1010).data, h.results)
+  assert.equal(h.putManyCalls.length, 0)
+})
+
+test('verified identical managed snapshots allow normal completed bitmap persistence', async () => {
+  const h = retainedResumeHarness()
+  await h.resume.ready
+  await h.resume.saveData(h.url)
+  h.downloadStates.states = [1, 1]
+  h.resume.needPutStates = true
+  for (const tick of h.intervalCallbacks) tick()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(Array.from(h.statesById.get(101).states), [1, 1])
+  assert.equal(h.metaByUrl.get(h.url).stateSummary.completed, 2)
+  assert.equal(h.putManyCalls.length, 1)
+})
+
 test('confirmed manual startup retains ordinary expiry behavior', async () => {
   const h = retainedResumeHarness({ custodyMode: 'manual', expire: true })
   await h.resume.ready
