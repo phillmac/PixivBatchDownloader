@@ -594,6 +594,60 @@ function worker(h) {
   h.workerListener = h.runtimeListeners.at(-1)
 }
 
+for (const outcome of ['accepted', 'rejected']) {
+  test(
+    'actual auxiliary worker submission remains pending until browser ' +
+      outcome,
+    async () => {
+      const h = harness()
+      worker(h)
+      const gate = deferred()
+      let settled = false
+      h.browser.downloads.download = (options) => {
+        h.nativeDownloads.push(options)
+        return gate.promise
+      }
+      // 将真实 SendDownload 的消息交给真实 worker，不伪造成功回执。
+      h.browser.runtime.sendMessage = (message) =>
+        h.workerListener(message, { tab: { id: 7 } })
+      const { SendDownload } = h.load('download/SendDownload.ts')
+      const pending = SendDownload.noReply(
+        new Blob(['sidecar']),
+        'sidecar.txt',
+        'downloadsAPI'
+      )
+      pending.then(
+        () => {
+          settled = true
+        },
+        () => {
+          settled = true
+        }
+      )
+      const rejected =
+        outcome === 'rejected'
+          ? assert.rejects(pending, /browser refused/)
+          : undefined
+      await flush()
+      assert.equal(h.nativeDownloads.length, 1)
+      assert.equal(settled, false)
+      if (outcome === 'accepted') {
+        gate.resolve(1)
+        await pending
+        assert.equal(h.deliveries.length, 0)
+        await h.onChanged({ id: 1, state: { current: 'complete' } })
+        assert.equal(h.deliveries.length, 0)
+        assert.ok(h.revoked.includes('blob:prepared'))
+      } else {
+        gate.reject(new Error('browser refused'))
+        await rejected
+      }
+      assert.equal(settled, true)
+      assert.equal(h.nativeDownloads.length, 1)
+    }
+  )
+}
+
 for (const native of ['complete', 'error', 'simulated']) {
   for (const delivered of ['resolved', 'rejected']) {
     test(`worker ${native}: stays active while pending, then ${delivered}`, async () => {

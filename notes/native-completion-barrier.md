@@ -25,6 +25,9 @@ path; a different version cannot supply the sidecar. Concurrent pages share a
 pending submission for the same work version; a failed submission does not enter
 the completed cache. Metadata awaits both selected formats. The existing ordinary
 auxiliary sender now propagates message submission failures.
+The worker awaits the auxiliary `downloads.download` call, so browser submission
+rejection reaches that sender. This acknowledgement still does not prove file
+completion or local custody.
 When neither sidecar is enabled for the work, completion does not inspect the
 queue for a source. Enabled sidecars share one index over the current queue's
 existing objects, released when the queue changes or completes. Per-completion
