@@ -982,3 +982,293 @@ test('actual native outcome client binds a version before work and observes comm
   })
   assert.equal(page[0].identity.version, attempt.identity.version)
 })
+
+/** 实际生产者、worker 和严格事务相连；主机确认是显式的离线替身，不宣称文件封存。 */
+async function producerHarness() {
+  const h = harness()
+  h.created = []
+  h.revoked = []
+  h.reads = 0
+  h.now = 0
+  h.context.performance = { now: () => h.now }
+  h.context.URL = {
+    createObjectURL(blob) {
+      h.created.push(blob)
+      return 'blob:https://www.pixiv.net/copy-' + h.created.length
+    },
+    revokeObjectURL: (value) => h.revoked.push(value),
+  }
+  h.context.window.setTimeout = (fn, ms) => {
+    if (ms === 1000)
+      return setTimeout(() => {
+        h.now += ms
+        fn()
+      }, 0)
+    if (h.timeOutReads && ms === 5000)
+      return setTimeout(() => {
+        h.now += ms
+        fn()
+      }, 0)
+    return setTimeout(fn, ms)
+  }
+  h.result = {
+    id: '100_p2',
+    idNum: 100,
+    type: 0,
+    original: 'synthetic-original',
+    ext: 'png',
+    uploadDate: 'synthetic-date',
+  }
+  h.addDependency('../store/Store', { store: { result: [h.result] } })
+  h.addDependency('../setting/Settings', {
+    settings: { imageSize: 'original' },
+  })
+  h.addDependency('./AutomationCommandBindings', {
+    getAutomationQueueIdentity: () => '123-456:7',
+  })
+  h.browser.runtime.sendMessage = async (message) => {
+    if (message.msg === 'ppbd_custody_read') {
+      h.reads++
+      await h.beforeRead?.(message)
+    }
+    const row = await h.send(message)
+    if (message.msg === 'ppbd_custody_save') await h.afterSave?.(row)
+    return row
+  }
+  h.native = h.load('download/NativeOutcomes.ts').nativeOutcomes
+  await h.native.arm(
+    {
+      taskId: 101,
+      digest: 'a'.repeat(64),
+      total: 1,
+      completed: 0,
+      queueIdentity: '123-456:7',
+    },
+    () => true
+  )
+  h.current = true
+  h.attempt = h.native.capture(0, h.result, () => h.current)
+  await h.attempt.begin('task-1')
+  h.ack = async (copy) => {
+    const row = await h.journal.read(copy)
+    const item = h.items.find((value) => value.id === row.downloadId)
+    Object.assign(item, {
+      state: 'complete',
+      bytesReceived: row.intent.identity.bytes,
+      totalBytes: row.intent.identity.bytes,
+    })
+    await h.send(h.bound(row, 'reconcile'))
+    return h.send(h.bound(row, 'acknowledge', { readyDigest: 'b'.repeat(64) }))
+  }
+  h.beforeRead = (message) => h.ack(message.copy)
+  h.save = (text = 'abc', kind = 'original') =>
+    h.attempt.save(new Blob([text]), 'pixiv/synthetic/shared.png', kind)
+  return h
+}
+
+test('actual producers retain identical, different and sidecar copies under one intended archive key', async () => {
+  const h = await producerHarness()
+  const rows = []
+  for (const [text, kind] of [
+    ['abc', 'original'],
+    ['abc', 'original'],
+    ['different', 'original'],
+    ['meta', 'auxiliary'],
+  ])
+    rows.push(await h.save(text, kind))
+  assert.equal(new Set(rows.map((row) => row.copy)).size, 4)
+  assert.equal(new Set(h.calls.map((call) => call.filename)).size, 4)
+  assert.ok(
+    h.calls.every((call) => call.conflictAction === 'uniquify' && !call.saveAs)
+  )
+  assert.equal(rows[0].intent.identity.sha256, rows[1].intent.identity.sha256)
+  assert.notEqual(
+    rows[0].intent.identity.sha256,
+    rows[2].intent.identity.sha256
+  )
+  assert.equal(rows[3].intent.identity.kind, 'auxiliary')
+  const outcome = await h.attempt.finish('complete')
+  assert.equal(outcome.state, 'saved')
+  assert.equal(Object.keys(outcome.copies).length, 4)
+  assert.equal(h.revoked.length, 4)
+  assert.equal(h.native.snapshot().pendingWrites, 0)
+  assert.equal(h.native.snapshot().failed, false)
+})
+
+test('a lost notification is recovered by reading the committed handoff without a second save', async () => {
+  const h = await producerHarness()
+  h.deliveryError = true
+  h.beforeRead = async (message) => {
+    await assert.rejects(h.ack(message.copy), /lost delivery/)
+  }
+  assert.equal((await h.save()).state, 'acknowledged')
+  assert.equal(h.calls.length, 1)
+  assert.equal(h.messages.length, 0)
+  assert.equal(h.reads, 1)
+})
+
+test('browser completion alone leaves the producer and native writes pending until host acknowledgement', async () => {
+  const h = await producerHarness()
+  let reached
+  const observed = new Promise((resolve) => {
+    reached = resolve
+  })
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  h.beforeRead = async (message) => {
+    h.complete()
+    const row = await h.journal.read(message.copy)
+    await h.send(h.bound(row, 'reconcile'))
+    reached()
+    await gate
+    return h.ack(message.copy)
+  }
+  let finished = false
+  const pending = h.save().then((row) => {
+    finished = true
+    return row
+  })
+  await observed
+  assert.equal(finished, false)
+  assert.equal(h.native.snapshot().pendingWrites, 1)
+  assert.throws(() => h.attempt.finish('complete'), /handoff still pending/)
+  assert.equal(h.revoked.length, 0)
+  release()
+  await pending
+  assert.equal(h.native.snapshot().pendingWrites, 0)
+})
+
+for (const failure of [
+  'lost-save-reply',
+  'wrong-version',
+  'owner-replaced',
+  'wrong-receipt',
+]) {
+  test(
+    'uncertain producer preserves bytes and pending obligation without replay: ' +
+      failure,
+    async () => {
+      const h = await producerHarness()
+      if (failure === 'lost-save-reply')
+        h.afterSave = () => {
+          throw new Error('lost acknowledgement')
+        }
+      if (failure === 'wrong-version')
+        h.afterSave = () => {
+          h.result.original = 'changed'
+        }
+      if (failure === 'owner-replaced')
+        h.afterSave = () => {
+          h.current = false
+        }
+      if (failure === 'wrong-receipt')
+        h.beforeRead = async (message) => {
+          const row = await h.journal.read(message.copy)
+          h.items[0].filename += '.unexpected'
+          await h.send(h.bound(row, 'reconcile'))
+        }
+      await assert.rejects(h.save())
+      assert.equal(h.calls.length, 1)
+      assert.equal(h.revoked.length, 0)
+      assert.equal(h.native.snapshot().failed, true)
+      const outcomes = await h.send({
+        msg: 'ppbd_custody_outcomes',
+        queue: h.attempt.identity.queue,
+      })
+      assert.equal(outcomes[0].state, 'pending')
+      assert.equal((await h.journal.page()).length, 1)
+    }
+  )
+}
+
+for (const failures of [2, 3]) {
+  test(
+    'transient producer reads have one explicit budget: ' + failures,
+    async () => {
+      const h = await producerHarness()
+      h.beforeRead = async (message) => {
+        if (h.reads <= failures)
+          throw new Error(
+            'Could not establish connection. Receiving end does not exist.'
+          )
+        return h.ack(message.copy)
+      }
+      if (failures === 2) assert.equal((await h.save()).state, 'acknowledged')
+      else await assert.rejects(h.save(), /Receiving end/)
+      assert.equal(h.calls.length, 1)
+      assert.equal(h.reads, 3)
+    }
+  )
+}
+
+test('lost ownership read errors fail immediately and never borrow transient retries', async () => {
+  const h = await producerHarness()
+  h.beforeRead = () => {
+    throw new Error('Local custody: copy owner changed')
+  }
+  await assert.rejects(h.save(), /copy owner changed/)
+  assert.equal(h.reads, 1)
+  assert.equal(h.calls.length, 1)
+})
+
+test('never-ending reads exhaust the bounded timeout budget without resending a save', async () => {
+  const h = await producerHarness()
+  h.timeOutReads = true
+  h.beforeRead = () => new Promise(() => {})
+  await assert.rejects(h.save(), /read timed out/)
+  assert.equal(h.reads, 3)
+  assert.equal(h.calls.length, 1)
+  assert.equal(h.revoked.length, 0)
+})
+
+test('continued readable but unacknowledged handoff exhausts its own budget and preserves the copy', async () => {
+  const h = await producerHarness()
+  h.beforeRead = undefined
+  await assert.rejects(h.save(), /handoff budget exhausted/)
+  assert.equal(h.reads, 180)
+  assert.equal(h.calls.length, 1)
+  assert.equal(h.revoked.length, 0)
+  assert.equal((await h.journal.page())[0].state, 'saving')
+})
+
+test('per-attempt producer copy bound survives completed handoffs and refuses an extra browser command', async () => {
+  const h = await producerHarness()
+  for (let n = 0; n < 32; n++) await h.save()
+  await assert.rejects(h.save(), /copy budget exhausted/)
+  assert.equal(h.calls.length, 32)
+  assert.equal(h.created.length, 32)
+})
+
+test('the full payload hash is included in native readiness before any browser command', async () => {
+  const h = await producerHarness()
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  const blob = { size: 3, slice: () => ({ arrayBuffer: () => gate }) }
+  const pending = h.attempt.save(blob, 'pixiv/synthetic/hash.png', 'original')
+  await Promise.resolve()
+  assert.equal(h.native.snapshot().pendingWrites, 1)
+  assert.equal(h.calls.length, 0)
+  assert.throws(() => h.attempt.finish('complete'), /handoff still pending/)
+  h.current = false
+  release(new Uint8Array([1, 2, 3]).buffer)
+  await assert.rejects(pending, /ownership changed/)
+  assert.equal(h.calls.length, 0)
+  assert.equal(h.created.length, 0)
+})
+
+test('failed copy intent persistence leaves the native obligation and issues no browser save', async () => {
+  const h = await producerHarness()
+  h.abortFrom = h.writes + 1
+  await assert.rejects(h.save())
+  assert.equal(h.calls.length, 0)
+  const rows = await h.send({
+    msg: 'ppbd_custody_outcomes',
+    queue: h.attempt.identity.queue,
+  })
+  assert.equal(rows[0].state, 'pending')
+  assert.equal(h.native.snapshot().failed, true)
+})

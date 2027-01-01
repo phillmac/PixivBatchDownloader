@@ -11,6 +11,7 @@ import { toast } from '../Toast'
 import { SendDownload } from './SendDownload'
 import { nameRuleManager } from '../setting/NameRuleManager'
 import { workSidecarKey } from './WorkSidecarSource'
+import type { AuxiliaryHandoff } from './CustodyProducer'
 
 // 为每个作品创建一个 txt 文件，保存这个作品的简介
 class SaveWorkDescription {
@@ -68,13 +69,18 @@ class SaveWorkDescription {
   }
 
   /** 原生控制器等待副产物提交；失败不登记完成，后续恢复保留明确的未完成位置。 */
-  public async saveFor(data: Result, check: () => void, run = '') {
+  public async saveFor(
+    data: Result,
+    check: () => void,
+    run = '',
+    handoff?: AuxiliaryHandoff
+  ) {
     check()
-    const key = JSON.stringify([run, workSidecarKey(data)])
+    const key = JSON.stringify([run, !!handoff, workSidecarKey(data)])
     if (this.savedIds.has(key)) return
     let pending = this.pending.get(key)
     if (!pending) {
-      pending = this.saveOne(data, check)
+      pending = this.saveOne(data, check, handoff)
       this.pending.set(key, pending)
     }
     try {
@@ -87,7 +93,11 @@ class SaveWorkDescription {
   }
 
   /** 使用完成屏障固定的作品级快照，不随页面完成顺序或后续队列替换改变。 */
-  private async saveOne(data: Result, check: () => void) {
+  private async saveOne(
+    data: Result,
+    check: () => void,
+    handoff?: AuxiliaryHandoff
+  ) {
     if (!settings.saveWorkDescription || !settings.saveEachDescription) {
       return
     }
@@ -122,7 +132,8 @@ class SaveWorkDescription {
       fileName,
       Tools.chooseDownloadMethod(!settings.rememberTheLastSaveLocation),
       undefined,
-      check
+      check,
+      handoff
     )
     return true
   }

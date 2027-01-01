@@ -17,6 +17,9 @@ import {
   outcomeStatus,
 } from './QueueOutcomeProtocol'
 import type { QueueAttempt } from '../serviceWorker/QueueOutcomeJournal'
+import { saveCustodyCopy } from './CustodyProducer'
+import { outcomeLimits } from './QueueOutcomeProtocol'
+import type { CopyIdentity } from './CustodyProtocol'
 
 /** 一个显式启用的原生队列；只保存标量，不为每个结果保留元数据副本。 */
 interface NativeOutcomeQueue {
@@ -32,6 +35,12 @@ export class NativeOutcomeAttempt {
   private begun?: Promise<QueueAttempt>
   /** 同一个终止事件只提交一次，重复事件共享提交结果。 */
   private finished?: { reason: OutcomeReason; promise: Promise<QueueAttempt> }
+  /** 每个尝试只保留副本数，不累计 Blob 或所有已完成文件。 */
+  private copies = 0
+  /** 载荷散列尚未完成时同样不能提交终止结果。 */
+  private pendingCopies = 0
+  /** 保存前绑定首次诊断号；它只是关联键，不作为下载成功依据。 */
+  private diagnostic?: string
 
   /** 只捕获必要身份，回调指向控制器已有的槽位检查。 */
   constructor(
@@ -40,7 +49,8 @@ export class NativeOutcomeAttempt {
     private readonly current: () => boolean,
     private readonly write: (
       request: Record<string, unknown>
-    ) => Promise<unknown>
+    ) => Promise<unknown>,
+    private readonly handoff: <T>(operation: () => Promise<T>) => Promise<T>
   ) {}
 
   /** 提交前后都检查所有权；失败后不推进位图或重新发起 GET。 */
@@ -74,7 +84,12 @@ export class NativeOutcomeAttempt {
 
   /** 先保留恢复义务，再进行历史查询、过滤或下载。 */
   begin(diagnostic: string) {
-    if (!this.begun)
+    requireCustody(
+      !this.diagnostic || this.diagnostic === diagnostic,
+      'attempt diagnostic changed'
+    )
+    if (!this.begun) {
+      this.diagnostic = diagnostic
       this.begun = this.send('ppbd_custody_begin', {
         identity: this.identity,
         diagnostic,
@@ -82,12 +97,45 @@ export class NativeOutcomeAttempt {
         requireCustody(row.state === 'pending', 'attempt already completed')
         return row
       })
+    }
     return this.begun
+  }
+
+  /** 原图与副产物都等待本地封存；每次实际保存使用新的隔离副本。 */
+  save(blob: Blob, archiveKey: string, kind: CopyIdentity['kind']) {
+    this.pendingCopies++
+    return this.handoff(async () => {
+      requireCustody(
+        this.begun && this.diagnostic && !this.finished,
+        'copy outside pending attempt'
+      )
+      await this.begun
+      requireCustody(
+        !this.finished && ++this.copies <= outcomeLimits.copies,
+        'attempt copy budget exhausted'
+      )
+      return saveCustodyCopy(
+        {
+          identity: this.identity,
+          document: this.document,
+          diagnostic: this.diagnostic,
+          current: () => this.current() && !this.finished,
+          write: this.write,
+          read: (request) => browser.runtime.sendMessage(request),
+        },
+        blob,
+        archiveKey,
+        kind
+      )
+    }).finally(() => {
+      this.pendingCopies--
+    })
   }
 
   /** 保存成功须由 worker 原子核对全部副本；其他结果不会冒充 saved。 */
   finish(reason: OutcomeReason) {
     requireCustody(this.begun, 'attempt was not registered')
+    requireCustody(this.pendingCopies === 0, 'copy handoff still pending')
     if (this.finished) {
       requireCustody(
         this.finished.reason === reason,
@@ -115,6 +163,8 @@ class NativeOutcomes {
   private active?: NativeOutcomeQueue
   /** 未完成写入及失败状态进入重启准备检查。 */
   private writes = 0
+  /** 整个本地封存等待都属于未结算写入，不只是浏览器消息往返。 */
+  private handoffs = 0
   /** 不自动清除不确定写入，恢复必须读取已经提交的记录。 */
   private failed = false
 
@@ -124,8 +174,21 @@ class NativeOutcomes {
       enabled: !!this.active,
       queue: this.active?.identity.queue,
       task: this.active?.identity.task,
-      pendingWrites: this.writes,
+      pendingWrites: this.writes + this.handoffs,
       failed: this.failed,
+    }
+  }
+
+  /** 不确定的封存使当前绑定失效，保留每份意图供监督器显式恢复。 */
+  private async handoff<T>(operation: () => Promise<T>) {
+    this.handoffs++
+    try {
+      return await operation()
+    } catch (error) {
+      this.failed = true
+      throw error
+    } finally {
+      this.handoffs--
     }
   }
 
@@ -167,7 +230,8 @@ class NativeOutcomes {
       current() &&
         checkpoint.completed === 0 &&
         !this.failed &&
-        this.writes === 0,
+        this.writes === 0 &&
+        this.handoffs === 0,
       'outcome activation requires a fresh stable checkpoint'
     )
     const identity = outcomeQueue(
@@ -232,7 +296,8 @@ class NativeOutcomes {
         getAutomationQueueIdentity() === queue.document &&
         store.result[position] === result &&
         assetVersionKey(result) === version,
-      (request) => this.write(request)
+      (request) => this.write(request),
+      (operation) => this.handoff(operation)
     )
   }
 }

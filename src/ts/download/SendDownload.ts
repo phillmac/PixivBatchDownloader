@@ -2,6 +2,7 @@ import browser from 'webextension-polyfill'
 import { Config } from '../Config'
 import { Utils } from '../utils/Utils'
 import { SendToBackEndData } from './DownloadType'
+import type { AuxiliaryHandoff } from './CustodyProducer'
 
 // 由于现在有两种下载方式：1. 调用浏览器的 downloads API；2. 使用 A 标签下载。所以在这里统一处理
 class SendDownload {
@@ -14,15 +15,29 @@ class SendDownload {
    * 提示：如果这个文件是某个抓取结果的附带文件，则应该根据 settings.rememberTheLastSaveLocation 来决定使用哪种下载方式。
    * @param conflictAction downloads API 遇到同名文件时的处理方式。如果未指定，后台脚本默认会使用 overwrite
    * @param check 附属保存的所有权检查；异步转换完成后必须仍属于原任务。
+   * @param handoff 受监督队列的本地封存屏障；存在时不调用传统保存或锚点。
    */
   static async noReply(
     blob: Blob,
     name: string,
     downloadMethod: 'downloadsAPI' | 'anchorDownload',
     conflictAction?: 'uniquify' | 'overwrite' | 'prompt',
-    check: () => void = () => {}
+    check: () => void = () => {},
+    handoff?: AuxiliaryHandoff
   ) {
     check()
+    if (handoff) {
+      if (
+        downloadMethod !== 'downloadsAPI' ||
+        Config.downloadsAPIDisabled ||
+        Config.sendBlob ||
+        Config.sendDataURL
+      )
+        throw new Error('Unsupported auxiliary custody save method')
+      await handoff(blob, name)
+      check()
+      return
+    }
     const blobURL = URL.createObjectURL(blob)
 
     // 如果需要使用 a.download 来下载文件

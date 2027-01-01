@@ -55,6 +55,8 @@ class Download {
       workType: data.result.type,
     })
     this.isCurrent = data.isCurrent
+    this.outcome = data.outcome
+    this.custodySaved = data.custodySaved
     this.beforeDownload(data)
   }
 
@@ -64,6 +66,10 @@ class Download {
   public readonly diagnosticId: string
   /** 暂停后重开时，旧任务不能再次领取下载槽。 */
   private readonly isCurrent?: () => boolean
+  /** 本次尝试的持久身份与原生完成回调，不从异步消息重新推断位置。 */
+  private readonly outcome?: downloadArgument['outcome']
+  /** 只在完整本地封存后回调拥有该下载槽的控制器。 */
+  private readonly custodySaved?: downloadArgument['custodySaved']
 
   /** 单文件只累计相同版本的真实 404，超时或 5xx 不作为缺失凭据。 */
   private missingURL?: string
@@ -233,7 +239,7 @@ class Download {
       // 发送下载任务
       const size = blob.size
       this.setProgressBar(_fileName, size, size)
-      this.sendDownload(blob, blobURL, _fileName, arg.id, arg.taskBatch)
+      await this.sendDownload(blob, blobURL, _fileName, arg.id, arg.taskBatch)
       return
     }
 
@@ -441,7 +447,7 @@ class Download {
       downloadDiagnostics.enter(this.diagnosticId, 'save-order-ready')
 
       // 发送下载任务
-      this.sendDownload(file, blobURL, _fileName, arg.id, arg.taskBatch)
+      await this.sendDownload(file, blobURL, _fileName, arg.id, arg.taskBatch)
       file = null as any
     } catch (error) {
       if (this.cancel) {
@@ -777,7 +783,15 @@ class Download {
         // 发送下载任务
         const blobURL = URL.createObjectURL(file)
         // 此时不会返回下载成功或失败的消息，所以这个抓取结果会保持下载中的状态
-        this.sendDownload(file, blobURL, newFileName, result.id, -1, false)
+        await this.sendDownload(
+          file,
+          blobURL,
+          newFileName,
+          result.id,
+          -1,
+          false
+        )
+        if (this.cancel) return null
         await Utils.sleep(200)
         setTimeout(() => {
           URL.revokeObjectURL(blobURL)
@@ -1015,31 +1029,75 @@ class Download {
       thumbURL || '.jpg'
     )
     await this.waitPreviousFileDownload()
-    this.sendDownload(
+    await this.sendDownload(
       thumbBlob,
       thumbBlobURL,
       thumbFileName,
       result.id,
       -1,
-      false
+      false,
+      'auxiliary'
     )
     setTimeout(() => {
       URL.revokeObjectURL(thumbBlobURL)
     }, 3000)
   }
 
+  /** 受监督的保存等待本地封存；普通手动下载继续使用既有浏览器流程。 */
   private async sendDownload(
     blob: Blob,
     blobURL: string,
     fileName: string,
     id: string,
     taskBatch: number,
-    reply = true
+    reply = true,
+    kind: 'original' | 'auxiliary' = 'original'
   ) {
     // 如果任务已停止，就不再下载这个文件
     if (this.cancel) {
       // 释放 blob URL
       URL.revokeObjectURL(blobURL)
+      return
+    }
+
+    if (this.outcome) {
+      // 这里只支持经过预检的 Chromium downloads API；不能回退到无回执的锚点。
+      try {
+        if (
+          settings.rememberTheLastSaveLocation ||
+          Config.downloadsAPIDisabled ||
+          Config.sendBlob ||
+          Config.sendDataURL
+        )
+          throw new Error('Unsupported local custody save method')
+        if (reply && !this.custodySaved)
+          throw new Error('Missing native custody completion')
+        const row = await this.outcome.save(blob, fileName, kind)
+        URL.revokeObjectURL(blobURL)
+        if (this.cancel) return
+        try {
+          EVT.fire('sendBrowserDownload')
+        } catch (error) {
+          // 计数/显示监听器失败不能否定已经封存的原图或触发重复下载。
+          console.warn('本地封存后的保存通知失败', error)
+        }
+        if (reply)
+          await this.custodySaved!({
+            id,
+            diagnosticId: this.diagnosticId,
+            blobURLFront: '',
+            blobURLBack: '',
+            uuid: false,
+            tabId: row.owner.tab,
+            browserDownloadId: row.downloadId,
+          })
+      } catch (error) {
+        // 丢失回执不代表没有保存；保留原尝试和可能仍在读取的 URL，不重发 GET。
+        this.error = true
+        console.error('本地封存未确认，保留副本与原生位置', error)
+        if (this.isCurrent?.() !== false)
+          EVT.fire('requestPauseDownload', { reason: 'local-custody-failed' })
+      }
       return
     }
 

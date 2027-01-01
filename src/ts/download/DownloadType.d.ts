@@ -31,6 +31,8 @@ export interface downloadArgument {
   taskBatch: number
   /** 普通手动流程保持原状；受监督的 custody 队列需要持久结果屏障。 */
   outcome?: NativeOutcomeAttempt
+  /** 仅由受保护的原图保存调用；传统 worker 消息不能冒充主机封存。 */
+  custodySaved?: (data: DonwloadSuccessData) => Promise<void>
 }
 
 // 前台向后台发送的任务信息

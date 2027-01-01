@@ -1689,8 +1689,8 @@ test('native final position also waits for durable custody outcome before succes
       return gate.promise
     },
   }
-  h.pageListener(pageResult('owned'))
-  h.pageListener(pageResult('owned'))
+  void ctl.completeSavedFile(pageResult('owned').data)
+  void ctl.completeSavedFile(pageResult('owned').data)
   await flush()
   assert.deepEqual(reasons, ['complete'])
   assert.equal(h.downloadStates.states[0], 0)
@@ -1719,7 +1719,7 @@ test('failed native custody outcome cannot be reported saved even after committe
       throw new Error('custody commit failed')
     },
   }
-  h.pageListener(pageResult('owned'))
+  void ctl.completeSavedFile(pageResult('owned').data)
   await flush()
   assert.equal(history, 1)
   assert.equal(writes, 1)
@@ -1729,7 +1729,7 @@ test('failed native custody outcome cannot be reported saved even after committe
     h.events.some((e) => e.name === 'downloadSuccess'),
     false
   )
-  h.pageListener(pageResult('owned'))
+  void ctl.completeSavedFile(pageResult('owned').data)
   await flush()
   assert.equal(writes, 1)
 })
@@ -1890,6 +1890,171 @@ test('native attempt persistence failure prevents even a history lookup before t
     h.events.find((e) => e.name === 'requestPauseDownload').data.reason,
     'native-outcome-failed'
   )
+})
+
+test('managed native task ignores legacy completion and error messages before history or progress', async () => {
+  const h = harness(),
+    ctl = controller(h)
+  ctl.taskList.work.outcome = {}
+  let histories = 0
+  h.historyCommit = async () => {
+    histories++
+  }
+  h.pageListener(pageResult('owned'))
+  h.pageListener(pageResult('owned', 'download_err', 'USER_CANCELED'))
+  h.pageListener(pageResult('owned', 'download_err', 'FILE_FAILED'))
+  await flush()
+  assert.equal(histories, 0)
+  assert.equal(h.downloadStates.states[0], 0)
+  assert.equal(ctl.taskList.work.completion, undefined)
+  assert.equal(h.sleeps.length, 0)
+})
+
+for (const kind of ['original', 'auxiliary']) {
+  test(
+    'actual file producer waits for local handoff without sending legacy saves: ' +
+      kind,
+    async () => {
+      const h = harness(),
+        { task, id } = attempt(h),
+        gate = deferred(),
+        saves = []
+      let completed = 0,
+        returned = false
+      task.outcome = {
+        async save(blob, key, role) {
+          saves.push({ blob, key, role })
+          await gate.promise
+          return { owner: { tab: 3 }, downloadId: 77 }
+        },
+      }
+      task.custodySaved = async (data) => {
+        completed++
+        assert.equal(data.diagnosticId, id)
+        assert.equal(data.browserDownloadId, 77)
+      }
+      const pending = task
+        .sendDownload(
+          new Blob(['abc']),
+          'blob:prepared',
+          'work.png',
+          'work',
+          25,
+          kind === 'original',
+          kind
+        )
+        .then(() => {
+          returned = true
+        })
+      await flush()
+      assert.equal(returned, false)
+      assert.equal(completed, 0)
+      assert.equal(saves[0].role, kind)
+      assert.equal(h.sent.length, 0)
+      gate.resolve()
+      await pending
+      assert.equal(completed, kind === 'original' ? 1 : 0)
+      assert.ok(h.revoked.includes('blob:prepared'))
+    }
+  )
+}
+
+test('actual producer refuses anchor fallback and pauses on uncertain custody without native retry', async () => {
+  for (const unsupported of [false, true]) {
+    const h = harness(),
+      { task } = attempt(h)
+    let saves = 0,
+      completed = 0
+    h.settings.rememberTheLastSaveLocation = unsupported
+    task.outcome = {
+      async save() {
+        saves++
+        throw new Error('handoff unavailable')
+      },
+    }
+    task.custodySaved = async () => {
+      completed++
+    }
+    await task.sendDownload(
+      new Blob(['abc']),
+      'blob:prepared',
+      'work.png',
+      'work',
+      25
+    )
+    assert.equal(saves, unsupported ? 0 : 1)
+    assert.equal(completed, 0)
+    assert.equal(h.sent.length, 0)
+    assert.equal(
+      h.events.filter(
+        (e) =>
+          e.name === 'requestPauseDownload' &&
+          e.data.reason === 'local-custody-failed'
+      ).length,
+      1
+    )
+    assert.equal(
+      h.events.some((e) => e.name === 'downloadError'),
+      false
+    )
+    assert.equal(h.revoked.length, 0)
+  }
+})
+
+test('late handoff cannot complete or pause a replacement file producer', async () => {
+  for (const failure of [false, true]) {
+    const h = harness(),
+      { task } = attempt(h),
+      gate = deferred()
+    let owned = true,
+      completed = 0
+    task.isCurrent = () => owned
+    task.outcome = { save: () => gate.promise }
+    task.custodySaved = async () => {
+      completed++
+    }
+    const pending = task.sendDownload(
+      new Blob(['abc']),
+      'blob:prepared',
+      'work.png',
+      'work',
+      25
+    )
+    await flush()
+    owned = false
+    if (failure) gate.reject(new Error('old handoff failed'))
+    else gate.resolve({ owner: { tab: 3 }, downloadId: 77 })
+    await pending
+    assert.equal(completed, 0)
+    assert.equal(
+      h.events.some((e) => e.name === 'requestPauseDownload'),
+      false
+    )
+  }
+})
+
+test('a failed save notification cannot invalidate a durable native handoff', async () => {
+  const h = harness(),
+    { task } = attempt(h)
+  let completed = 0
+  h.eventFailure = 'sendBrowserDownload'
+  task.outcome = { save: async () => ({ owner: { tab: 3 }, downloadId: 77 }) }
+  task.custodySaved = async () => {
+    completed++
+  }
+  await task.sendDownload(
+    new Blob(['abc']),
+    'blob:prepared',
+    'work.png',
+    'work',
+    25
+  )
+  assert.equal(completed, 1)
+  assert.equal(
+    h.events.some((e) => e.name === 'requestPauseDownload'),
+    false
+  )
+  assert.equal(h.sent.length, 0)
 })
 
 for (const stage of ['meta', 'description', 'history']) {
