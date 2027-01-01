@@ -282,6 +282,8 @@ class DownloadControl {
       // 注意：有些文件是不会返回消息的，所以它们不会触发这个提示
       if (msg.msg === 'downloaded' || msg.msg === 'download_err') {
         const task = this.taskList[msg.data?.id]
+        // custody 保存不使用传统完成/错误消息；只有原生生产者的封存回调可以接管。
+        if (task?.outcome) return
         if (
           !task ||
           (task.diagnosticId && task.diagnosticId !== msg.data.diagnosticId)
@@ -889,7 +891,17 @@ class DownloadControl {
           }
         )
       URL.revokeObjectURL(data.blobURLFront)
-      await completeDownload(result, data, current, task.run)
+      await completeDownload(
+        result,
+        data,
+        current,
+        task.run,
+        task.outcome
+          ? async (blob, key) => {
+              await task.outcome!.save(blob, key, 'auxiliary')
+            }
+          : undefined
+      )
       if (task.outcome) await task.outcome.finish('complete')
       if (!current()) throw new Error('Download completion ownership changed')
       EVT.fire('downloadSuccess', data)
@@ -1052,6 +1064,16 @@ class DownloadControl {
         progressBarIndex: progressBarIndex,
         taskBatch: this.taskBatch,
         outcome: task.outcome,
+        custodySaved: task.outcome
+          ? async (data) => {
+              if (
+                this.taskList[workData.id] !== task ||
+                data.diagnosticId !== task.diagnosticId
+              )
+                throw new Error('Native custody completion owner changed')
+              await this.completeSavedFile(data)
+            }
+          : undefined,
       }
 
       // 建立下载

@@ -6,6 +6,7 @@ import { Utils } from '../utils/Utils'
 import { Tools } from '../Tools'
 import { SendDownload } from './SendDownload'
 import { workSidecarKey } from './WorkSidecarSource'
+import type { AuxiliaryHandoff } from './CustodyProducer'
 
 // 为每个作品创建一个单独的文件，保存这个作品的元数据
 class SaveWorkMeta {
@@ -69,13 +70,18 @@ class SaveWorkMeta {
   }
 
   /** 原生控制器等待副产物提交；失败不登记完成，后续恢复保留明确的未完成位置。 */
-  public async saveFor(data: Result, check: () => void, run = '') {
+  public async saveFor(
+    data: Result,
+    check: () => void,
+    run = '',
+    handoff?: AuxiliaryHandoff
+  ) {
     check()
-    const key = JSON.stringify([run, workSidecarKey(data)])
+    const key = JSON.stringify([run, !!handoff, workSidecarKey(data)])
     if (this.savedIds.has(key)) return
     let pending = this.pending.get(key)
     if (!pending) {
-      pending = this.saveMeta(data, check)
+      pending = this.saveMeta(data, check, handoff)
       this.pending.set(key, pending)
     }
     try {
@@ -88,7 +94,11 @@ class SaveWorkMeta {
   }
 
   /** 使用完成屏障固定的作品级快照，不随页面完成顺序或后续队列替换改变。 */
-  private async saveMeta(data: Result, check: () => void) {
+  private async saveMeta(
+    data: Result,
+    check: () => void,
+    handoff?: AuxiliaryHandoff
+  ) {
     // 如果所有类型的作品都不需要保存元数据
     if (
       !settings.saveMetaType0 &&
@@ -124,13 +134,18 @@ class SaveWorkMeta {
     // 拼接出元数据文件的文件名，不包含后缀名
     const metaFileName = `${part1}-meta`
 
-    await this.saveTXT(data, metaFileName, check)
-    await this.saveJSON(data, metaFileName, check)
+    await this.saveTXT(data, metaFileName, check, handoff)
+    await this.saveJSON(data, metaFileName, check, handoff)
     return true
   }
 
   /** 等待当前格式提交，并把失败传回原生完成屏障。 */
-  private async saveTXT(data: Result, metaFileName: string, check: () => void) {
+  private async saveTXT(
+    data: Result,
+    metaFileName: string,
+    check: () => void,
+    handoff?: AuxiliaryHandoff
+  ) {
     if (!settings.saveMetaFormatTXT) {
       return
     }
@@ -180,7 +195,8 @@ class SaveWorkMeta {
       metaFileName + '.txt',
       Tools.chooseDownloadMethod(!settings.rememberTheLastSaveLocation),
       undefined,
-      check
+      check,
+      handoff
     )
   }
 
@@ -188,7 +204,8 @@ class SaveWorkMeta {
   private async saveJSON(
     data: Result,
     metaFileName: string,
-    check: () => void
+    check: () => void,
+    handoff?: AuxiliaryHandoff
   ) {
     if (!settings.saveMetaFormatJSON) {
       return
@@ -201,7 +218,8 @@ class SaveWorkMeta {
       metaFileName + '.json',
       Tools.chooseDownloadMethod(!settings.rememberTheLastSaveLocation),
       undefined,
-      check
+      check,
+      handoff
     )
   }
 }

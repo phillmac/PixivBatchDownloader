@@ -151,6 +151,59 @@ async function settle(h, promise) {
   )
 }
 
+test('actual TXT, JSON and description producers all wait for protected local handoff before history', async () => {
+  const h = harness()
+  h.store.result = [h.result]
+  const copies = []
+  const handoff = (blob, key) => {
+    const gate = deferred()
+    copies.push({ blob, key, ...gate })
+    return gate.promise
+  }
+  const { completeDownload } = h.load('download/DownloadCompletion.ts')
+  const promise = completeDownload(
+    h.result,
+    { id: h.result.id, uuid: false },
+    () => true,
+    'custody-run',
+    handoff
+  )
+  for (let n = 0; n < 3; n++) {
+    await flush()
+    assert.equal(copies.length, n + 1)
+    assert.equal(h.committed.length, 0)
+    copies[n].resolve()
+  }
+  await promise
+  assert.equal(h.committed.length, 1)
+  assert.equal(h.sent.length, 0)
+  assert.ok(copies[0].key.endsWith('-meta.txt'))
+  assert.ok(copies[1].key.endsWith('-meta.json'))
+  assert.equal(await copies[2].blob.text(), h.result.description)
+})
+
+test('a failed protected sidecar retains the native history boundary and never falls back to overwrite', async () => {
+  const h = harness()
+  h.store.result = [h.result]
+  let copies = 0
+  const { completeDownload } = h.load('download/DownloadCompletion.ts')
+  await assert.rejects(
+    completeDownload(
+      h.result,
+      { id: h.result.id, uuid: false },
+      () => true,
+      'custody-run',
+      async () => {
+        if (++copies === 2) throw new Error('host seal failed')
+      }
+    ),
+    /host seal failed/
+  )
+  assert.equal(copies, 2)
+  assert.equal(h.committed.length, 0)
+  assert.equal(h.sent.length, 0)
+})
+
 for (const restored of [false, true]) {
   test(
     'work sidecars stay identical when later pages finish first; restored=' +
