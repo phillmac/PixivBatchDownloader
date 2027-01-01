@@ -8,10 +8,11 @@ import { Result } from '../store/StoreType'
 import { IndexedDB } from '../utils/IndexedDB'
 import { Utils } from '../utils/Utils'
 import { toast } from '../Toast'
-import { nativeOutcomes } from './NativeOutcomes'
+import { nativeOutcomes, NativeLifecycleCheckpoint } from './NativeOutcomes'
 import { exportCustody } from './ExportCustody'
-import { boundaryLimits } from './QueueOutcomeProtocol'
+import { boundaryLimits, QueueBoundary } from './QueueOutcomeProtocol'
 import { requireCustody } from './CustodyProtocol'
+import { nativeTaskRetirement } from './NativeTaskRetirement'
 
 interface TaskMeta {
   id: number
@@ -245,6 +246,56 @@ class Resume {
       'native checkpoint boundary changed'
     )
     this.lifecycleTask = undefined
+  }
+
+  /** 已封口完成任务只退役活动索引；保持文档冻结，下一波使用新的已验证文档。 */
+  public async retireCheckpoint(
+    checkpoint: NativeLifecycleCheckpoint,
+    boundary: QueueBoundary,
+    current: () => boolean
+  ) {
+    await this.ready
+    const meta = this.currentMeta,
+      results = store.result
+    const stable = () =>
+      current() &&
+      this.writesSettled &&
+      this.lifecycleTask === checkpoint.taskId &&
+      this.currentMeta === meta &&
+      this.taskId === checkpoint.taskId &&
+      store.result === results &&
+      results.length === checkpoint.total &&
+      downloadStates.states.length === checkpoint.total &&
+      downloadStates.states.every((bit) => bit === 1)
+    requireCustody(
+      meta && this.IDB.db && stable(),
+      'native retirement not frozen or settled'
+    )
+    const receipt = await nativeTaskRetirement(
+      this.IDB.db,
+      checkpoint.taskId,
+      boundary.boundary,
+      {
+        checkpoint: { ...checkpoint, url: this.getURL() },
+        boundary: boundary.boundary,
+        boundaryDigest: boundary.digest,
+        preparation: boundary.preparation,
+        metadata: JSON.stringify(meta),
+        results,
+        current: stable,
+      }
+    )
+    requireCustody(receipt, 'native retirement receipt unavailable')
+    this.persistenceGeneration++
+    this.invalidateTaskOwnership(checkpoint.taskId)
+    return receipt
+  }
+
+  /** 主机或浏览器回执丢失后只读恢复；逐项核对仍保留的原生数据。 */
+  public async retiredCheckpoint(taskId: number, boundary: string) {
+    await this.ready
+    requireCustody(this.IDB.db, 'native retirement database unavailable')
+    return nativeTaskRetirement(this.IDB.db, taskId, boundary)
   }
 
   // 初始化数据库，获取数据库对象

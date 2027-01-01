@@ -503,6 +503,78 @@ class NativeOutcomes {
     }
   }
 
+  /** 退役前独立读取不可变完成封口和真实 worker 所有权，不重发任何持久命令。 */
+  async retirementBoundary(
+    checkpoint: NativeLifecycleCheckpoint,
+    boundaryId: string,
+    digest: string,
+    current: () => boolean | Promise<boolean>
+  ) {
+    const identity = outcomeQueue(
+        checkpoint.taskId,
+        checkpoint.digest,
+        checkpoint.total
+      ),
+      document = checkpoint.queueIdentity
+    validateBoundaryBits(identity, checkpoint.bits, 'retire')
+    requireCustody(
+      this.active &&
+        this.held &&
+        !this.lifecycle &&
+        !this.failed &&
+        this.writes === 0 &&
+        this.handoffs === 0 &&
+        checkpoint.completed === checkpoint.total &&
+        document === getAutomationQueueIdentity() &&
+        canonical(this.active) === canonical({ identity, document }) &&
+        isHex(boundaryId, 32) &&
+        isHex(digest),
+      'native retirement requires the sealed owner'
+    )
+    const preparation = await exportCustody.prepare(),
+      exports = exportCustody.snapshot()
+    requireCustody(
+      exports.held &&
+        !exports.failed &&
+        exports.pendingWrites === 0 &&
+        exports.pendingBytes === 0,
+      'native retirement exports unsettled'
+    )
+    const boundary = validateQueueBoundary(
+      await this.lifecycleRead({
+        msg: 'ppbd_custody_boundary_read',
+        boundary: boundaryId,
+        document,
+      })
+    )
+    const row = outcomeFields(
+      await this.lifecycleRead({
+        msg: 'ppbd_custody_queue_read',
+        identity,
+        document,
+      }),
+      'closed,identity,owner,queue'
+    )
+    requireCustody(
+      boundary.boundary === boundaryId &&
+        boundary.digest === digest &&
+        boundary.purpose === 'retire' &&
+        !boundary.adopted &&
+        boundary.preparation === preparation &&
+        boundary.bits === checkpoint.bits &&
+        canonical(boundary.identity) === canonical(identity) &&
+        row.closed === true &&
+        row.queue === identity.queue &&
+        canonical(row.identity) === canonical(identity) &&
+        canonical(validateOutcomeOwner(row.owner)) ===
+          canonical(boundary.owner) &&
+        boundary.owner.document === document &&
+        (await current()),
+      'native retirement seal changed'
+    )
+    return boundary
+  }
+
   /** 不读取全部历史；只验证当前槽位和预先绑定的队列。 */
   capture(position: number, result: Result, current: () => boolean) {
     const queue = this.active

@@ -60,8 +60,9 @@ for (const abort of [false, true])
   })
 
 /** Actual checkpoint API, content producers and worker/IDB; only native storage/UI and host acknowledgements are synthetic. */
-function lifecycleHarness() {
+function lifecycleHarness(options = {}) {
   const h = exportHarness()
+  h.taskId = 101
   h.bits = '000'
   h.store = {
     loggedUserID: '1',
@@ -98,6 +99,8 @@ function lifecycleHarness() {
       nativeSettled: true,
       historySettled: true,
       held: false,
+      intervals: [],
+      sender,
     }
     const url = 'https://www.pixiv.net/en/users/1',
       location = { href: url }
@@ -123,12 +126,12 @@ function lifecycleHarness() {
       },
       committedStates: async () => h.bits,
       holdCheckpoint: (id) => {
-        assert.equal(id, 101)
+        assert.equal(id, h.taskId)
         assert.equal(f.nativeSettled, true)
         f.held = true
       },
       releaseCheckpoint: (id) => {
-        assert.equal(id, 101)
+        assert.equal(id, h.taskId)
         f.held = false
       },
     }
@@ -137,6 +140,7 @@ function lifecycleHarness() {
       '../Config': { Config: {} },
       '../EVT': {
         EVT: {
+          list: new Proxy({}, { get: (_, key) => key }),
           fire: () => {
             f.paused = true
           },
@@ -166,6 +170,17 @@ function lifecycleHarness() {
         getAutomationCommands: async () => {
           const completed = [...h.bits].filter((x) => x === '1').length,
             pending = h.bits.length - completed
+          const durable = options.nativeStorage
+            ? await f.resume.getSavedTaskStatus()
+            : {
+                id: h.taskId,
+                total: h.bits.length,
+                completed,
+                pending,
+                inProgress: 0,
+                url,
+                URLWhenCrawlStart: url,
+              }
           return {
             ready: true,
             downloadReady: true,
@@ -178,26 +193,52 @@ function lifecycleHarness() {
                   : 'READY'
                 : 'IDLE',
               queueIdentity: f.document,
-              durable: {
-                id: 101,
-                total: 3,
-                completed,
-                pending,
-                inProgress: 0,
-                url,
-                URLWhenCrawlStart: url,
-              },
+              durable,
               controller: {
                 taskCount: 0,
                 waitingCount: 0,
                 remainingDownload: pending,
-                resultLength: 3,
+                resultLength: h.store.result.length,
                 ...f.controller,
               },
             },
           }
         },
       },
+    }
+    f.downloadStates = {
+      states: [],
+      replace(value) {
+        this.states = value
+      },
+      downloadedCount() {
+        return this.states.filter((x) => x === 1).length
+      },
+      summary() {
+        return {
+          total: this.states.length,
+          completed: this.downloadedCount(),
+          pending: this.states.filter((x) => x === -1).length,
+          inProgress: this.states.filter((x) => x === 0).length,
+        }
+      },
+    }
+    if (options.nativeStorage) {
+      delete deps['./Resume']
+      Object.assign(deps, {
+        '../utils/Utils': { Utils: { isPixiv: () => true } },
+        '../Log': { log: { log() {}, success() {}, warning() {} } },
+        '../Language': { lang: { transl: (s) => s } },
+        '../Toast': { toast: { show() {} } },
+        '../store/States': {
+          states: {
+            busy: false,
+            settingInitialized: false,
+            async waitSettingInitialized() {},
+          },
+        },
+        './DownloadStates': { downloadStates: f.downloadStates },
+      })
     }
     const context = vm.createContext({
       console,
@@ -207,15 +248,63 @@ function lifecycleHarness() {
       Blob,
       crypto: require('node:crypto').webcrypto,
       performance,
+      Date,
+      indexedDB: h.factory,
+      IDBKeyRange,
+      localStorage: { getItem: () => String(Date.now()), setItem() {} },
       URL: {
         createObjectURL: () => 'blob:https://www.pixiv.net/synthetic',
         revokeObjectURL() {},
       },
-      window: { location, setTimeout, clearTimeout },
+      window: {
+        location,
+        setTimeout,
+        clearTimeout,
+        addEventListener() {},
+        removeEventListener() {},
+        setInterval: (fn) => f.intervals.push(fn),
+      },
     })
     f.load = diagnosticsLoader(context, deps)
     f.native = f.load('download/NativeOutcomes.ts').nativeOutcomes
     f.exports = f.load('download/ExportCustody.ts').exportCustody
+    f.resume = options.nativeStorage
+      ? f.load('download/Resume.ts').resume
+      : resume
+    f.initialize = async (seed = false) => {
+      assert.ok(options.nativeStorage)
+      await f.resume.ready
+      const db = f.resume.IDB
+      f.db = db
+      h.store.resetDownloadCount = () => {}
+      if (seed) {
+        const bits = [...h.bits].map((b) => (b === '1' ? 1 : -1))
+        await db.putMany([
+          {
+            storeName: 'taskMeta',
+            data: {
+              id: h.taskId,
+              url,
+              URLWhenCrawlStart: url,
+              part: 1,
+              date: new Date(0),
+              stateSummary: {
+                total: bits.length,
+                completed: bits.filter((b) => b === 1).length,
+                pending: bits.filter((b) => b === -1).length,
+                inProgress: 0,
+              },
+            },
+          },
+          { storeName: 'taskStates', data: { id: h.taskId, states: bits } },
+          {
+            storeName: 'taskData',
+            data: { id: Number(`${h.taskId}0`), data: h.store.result },
+          },
+        ])
+      }
+      await f.resume.restoreData()
+    }
     f.api = f.load('download/BatchCheckpoint.ts')
     f.checkpoint = () =>
       f.api.custodyCheckpoint(h.bits.includes('0') ? 'restart' : 'retire')
@@ -266,12 +355,292 @@ function lifecycleHarness() {
       }
       await attempt.finish(save ? 'complete' : 'duplicate')
       h.bits = h.bits.slice(0, position) + '1' + h.bits.slice(position + 1)
+      if (options.nativeStorage) {
+        f.downloadStates.states[position] = 1
+        f.resume.needPutStates = true
+        f.intervals[0]()
+        for (let i = 0; !f.resume.writesSettled && i < 100; i++)
+          await new Promise(setImmediate)
+        assert.equal(f.resume.writesSettled, true)
+      }
       f.revision++
     }
     return f
   }
   return h
 }
+
+async function completedNativeFixture() {
+  const h = lifecycleHarness({ nativeStorage: true }),
+    f = h.newDocument(1)
+  await f.initialize(true)
+  await f.run({ command: 'arm' })
+  await f.finish(0, true)
+  await f.finish(1)
+  await f.finish(2)
+  const sealed = await f.run({
+    command: 'seal',
+    boundary: 'd'.repeat(32),
+    purpose: 'retire',
+  })
+  return {
+    h,
+    f,
+    sealed,
+    permit: await f.permit(),
+    operation: {
+      command: 'retire',
+      boundary: sealed.boundary.boundary,
+      digest: sealed.boundary.digest,
+    },
+  }
+}
+
+test('actual native retirement preserves all recovery records and pending archive copies, then admits a fresh document queue', async () => {
+  const { h, f, sealed, permit, operation } = await completedNativeFixture()
+  const before = await f.db.getMany([
+    { storeName: 'taskMeta', key: 101 },
+    { storeName: 'taskStates', key: 101 },
+    { storeName: 'taskData', key: 1010 },
+  ])
+  const retired = await f.run(operation, permit)
+  assert.equal(retired.state, 'retired')
+  assert.equal(retired.receipt.metadata, JSON.stringify(before[0]))
+  assert.equal(await f.checkpoint(), null)
+  assert.equal(await f.db.get('taskMeta', 101), null)
+  assert.deepEqual(await f.db.get('taskStates', 101), before[1])
+  assert.deepEqual(await f.db.get('taskData', 1010), before[2])
+  assert.equal(f.resume.lifecycleTask, 101)
+  assert.equal(f.native.ready(), false)
+  assert.equal((await h.journal.read(f.copy)).state, 'released')
+  await assert.rejects(f.run(operation, permit), /checkpoint mismatch/)
+  const receipt = await f.api.custodyRetirement(101, sealed.boundary.boundary)
+  assert.equal(JSON.stringify(receipt), JSON.stringify(retired.receipt))
+  await assert.rejects(f.resume.saveData(), /lifecycle held/)
+  f.db.db.close()
+  const next = h.newDocument(2)
+  await next.initialize()
+  assert.equal(await next.resume.getSavedTaskStatus(), null)
+  assert.deepEqual(
+    await next.api.custodyRetirement(101, sealed.boundary.boundary),
+    receipt
+  )
+  h.taskId = 202
+  h.bits = '000'
+  h.store.result = h.store.result.map((row) => ({
+    ...row,
+    id: row.id.replace('100', '200'),
+    idNum: 200,
+  }))
+  await next.initialize(true)
+  await next.run({ command: 'arm' })
+  assert.equal(next.native.ready(), true)
+  assert.equal(h.calls.length, 1)
+  assert.deepEqual(
+    await next.api.custodyRetirement(101, sealed.boundary.boundary),
+    receipt
+  )
+  next.db.db.close()
+})
+
+test('retirement with a lost command reply recovers by reads after document replacement', async () => {
+  const { h, f, permit, operation } = await completedNativeFixture()
+  await assert.rejects(
+    (async () => {
+      await f.run(operation, permit)
+      throw new Error('lost outer reply')
+    })(),
+    /lost outer reply/
+  )
+  const writes = h.writes,
+    calls = h.calls.length
+  f.db.db.close()
+  const fresh = h.newDocument(2)
+  await fresh.initialize()
+  const receipt = await fresh.api.custodyRetirement(101, operation.boundary)
+  assert.equal(receipt.checkpoint.bits, '111')
+  assert.equal(receipt.boundaryDigest, operation.digest)
+  assert.equal(await fresh.resume.getSavedTaskStatus(), null)
+  assert.equal(h.writes, writes)
+  assert.equal(h.calls.length, calls)
+  assert.equal(fresh.native.ready(), false)
+  fresh.db.db.close()
+})
+
+test('retirement abort after request success rolls back metadata removal, receipt and generation together', async () => {
+  const { f, permit, operation } = await completedNativeFixture()
+  const transaction = f.db.db.transaction.bind(f.db.db)
+  let requestSucceeded = false
+  f.db.db.transaction = (...args) => {
+    const tx = transaction(...args)
+    if (args[1] !== 'readwrite') return tx
+    assert.equal(args[2].durability, 'strict')
+    const objectStore = tx.objectStore.bind(tx)
+    tx.objectStore = (name) => {
+      const store = objectStore(name),
+        add = store.add.bind(store)
+      store.add = (row) => {
+        const request = add(row)
+        if (row.id === 'retired-task:101')
+          request.addEventListener('success', () => {
+            requestSucceeded = true
+            tx.abort()
+          })
+        return request
+      }
+      return store
+    }
+    return tx
+  }
+  await assert.rejects(f.run(operation, permit), /aborted/i)
+  assert.equal(requestSucceeded, true)
+  assert.ok(await f.db.get('taskMeta', 101))
+  assert.equal(await f.api.custodyRetirement(101, operation.boundary), null)
+  assert.equal((await f.db.get('resumeControl', 'shared')).generation, 0)
+  assert.equal((await f.db.get('taskStates', 101)).states.join(','), '1,1,1')
+  assert.equal((await f.db.get('taskData', 1010)).data.length, 3)
+  assert.equal(f.native.ready(), false)
+  f.db.db.close()
+})
+
+for (const corruption of [
+  'bitmap',
+  'version',
+  'missing-chunk',
+  'wrong-seal',
+  'worker-owner',
+  'history-write',
+  'active-save',
+  'settings-during-proof',
+])
+  test(`retirement rejects ${corruption} before removing any native data`, async () => {
+    const { h, f, permit, operation } = await completedNativeFixture()
+    if (corruption === 'bitmap')
+      await f.db.putMany([
+        { storeName: 'taskStates', data: { id: 101, states: [1, 0, 1] } },
+      ])
+    if (corruption === 'version') {
+      const row = await f.db.get('taskData', 1010)
+      row.data[1].original = 'different-version'
+      await f.db.putMany([{ storeName: 'taskData', data: row }])
+    }
+    if (corruption === 'missing-chunk')
+      await f.db.deleteMany([{ storeName: 'taskData', key: 1010 }])
+    if (corruption === 'wrong-seal') operation.digest = 'f'.repeat(64)
+    if (corruption === 'worker-owner') f.sender.documentId = 'f'.repeat(32)
+    if (corruption === 'history-write') f.historySettled = false
+    if (corruption === 'active-save') f.controller = { taskCount: 1 }
+    if (corruption === 'settings-during-proof')
+      f.beforeSend = async (request) => {
+        if (request.msg === 'ppbd_custody_boundary_read')
+          h.settings.imageSize = 'regular'
+      }
+    await assert.rejects(f.run(operation, permit))
+    assert.ok(await f.db.get('taskMeta', 101))
+    assert.equal(await f.api.custodyRetirement(101, operation.boundary), null)
+    assert.equal((await f.db.get('resumeControl', 'shared')).generation, 0)
+    f.db.db.close()
+  })
+
+test('native storage retirement covers 10000 positions across chunks and fences stale writers', async () => {
+  const h = lifecycleHarness({ nativeStorage: true }),
+    f = h.newDocument(1)
+  await f.initialize()
+  const url = 'https://www.pixiv.net/en/users/2',
+    results = Array.from({ length: 10000 }, (_, position) => ({
+      ...h.store.result[0],
+      id: `200_p${position}`,
+      idNum: 200,
+    })),
+    metadata = {
+      id: 202,
+      url,
+      URLWhenCrawlStart: url,
+      part: 2,
+      date: new Date(0),
+    },
+    checkpoint = {
+      taskId: 202,
+      digest: 'f'.repeat(64),
+      total: 10000,
+      completed: 10000,
+      queueIdentity: '1-456:0',
+      bits: '1'.repeat(10000),
+      url,
+    }
+  await f.db.putMany([
+    { storeName: 'taskMeta', data: metadata },
+    {
+      storeName: 'taskStates',
+      data: { id: 202, states: Array(10000).fill(1) },
+    },
+    { storeName: 'taskData', data: { id: 2020, data: results.slice(0, 6000) } },
+    { storeName: 'taskData', data: { id: 2021, data: results.slice(6000) } },
+  ])
+  const transaction = f.load(
+      'download/NativeTaskRetirement.ts'
+    ).nativeTaskRetirement,
+    boundary = 'a'.repeat(32)
+  const receipt = await transaction(f.db.db, 202, boundary, {
+    checkpoint,
+    boundary,
+    boundaryDigest: 'b'.repeat(64),
+    preparation: h.preparation,
+    metadata: JSON.stringify(metadata),
+    results,
+    current: () => true,
+  })
+  assert.equal(receipt.checkpoint.bits.length, 10000)
+  assert.ok(Buffer.byteLength(JSON.stringify(receipt)) < 16384)
+  assert.equal(
+    (await transaction(f.db.db, 202, boundary)).digest,
+    receipt.digest
+  )
+  assert.equal(
+    await f.db.putManyIfFieldEquals(
+      [{ storeName: 'taskMeta', data: metadata }],
+      'resumeControl',
+      'shared',
+      'generation',
+      0
+    ),
+    false
+  )
+  assert.equal(
+    await f.db.putManyIfPresent(
+      [{ storeName: 'taskStates', data: { id: 202, states: [] } }],
+      'taskMeta',
+      202
+    ),
+    false
+  )
+  const last = await f.db.get('taskData', 2021)
+  assert.equal(last.data.length, 4000)
+  last.data[0].original = 'changed-later-chunk'
+  await f.db.putMany([{ storeName: 'taskData', data: last }])
+  await assert.rejects(transaction(f.db.db, 202, boundary), /payload changed/)
+  assert.equal((await f.db.get('taskStates', 202)).states.length, 10000)
+  f.db.db.close()
+})
+
+test('read-only retirement reconciliation detects changed retained payload and never repairs it', async () => {
+  const { f, permit, operation } = await completedNativeFixture()
+  await f.run(operation, permit)
+  const row = await f.db.get('taskData', 1010)
+  row.data[1].original = 'same-count-different-version'
+  await f.db.putMany([{ storeName: 'taskData', data: row }])
+  await assert.rejects(
+    f.api.custodyRetirement(101, operation.boundary),
+    /payload changed/
+  )
+  assert.equal(
+    (await f.db.get('taskData', 1010)).data[1].original,
+    'same-count-different-version'
+  )
+  assert.ok(await f.db.get('resumeControl', 'retired-task:101'))
+  assert.equal(await f.db.get('taskMeta', 101), null)
+  f.db.db.close()
+})
 
 test('native lifecycle performs two exact adoptions with a released copy still awaiting archival', async () => {
   const h = lifecycleHarness(),

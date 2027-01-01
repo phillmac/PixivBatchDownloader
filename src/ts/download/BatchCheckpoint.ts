@@ -166,7 +166,10 @@ function lifecycleIdentity(
 
 /** 单次命令只操作既有任务的 custody；任何丢失回执只能选择只读 reconcile。 */
 export async function runNativeLifecycle(command: {
-  operation: NativeLifecycleRequest | { command: 'reconcile' }
+  operation:
+    | NativeLifecycleRequest
+    | { command: 'reconcile' }
+    | { command: 'retire'; boundary: string; digest: string }
   checkpoint: NativeLifecyclePermit
 }) {
   outcomeFields(command, 'checkpoint,operation')
@@ -177,14 +180,16 @@ export async function runNativeLifecycle(command: {
   )
   requireCustody(
     operation &&
-      ['arm', 'seal', 'adopt', 'reconcile'].includes(operation.command),
+      ['arm', 'seal', 'adopt', 'reconcile', 'retire'].includes(
+        operation.command
+      ),
     'invalid native lifecycle command'
   )
   outcomeFields(
     operation,
     operation.command === 'seal'
       ? 'boundary,command,purpose'
-      : operation.command === 'adopt'
+      : operation.command === 'adopt' || operation.command === 'retire'
         ? 'boundary,command,digest'
         : 'command'
   )
@@ -222,6 +227,27 @@ export async function runNativeLifecycle(command: {
           canonical(lifecycleIdentity(checkpoint))
       )
     }
+    if (operation.command === 'retire') {
+      const custody = JSON.stringify(nativeOutcomes.snapshot()),
+        configuration = JSON.stringify([store.loggedUserID, settings])
+      const boundary = await nativeOutcomes.retirementBoundary(
+        lifecycleIdentity(checkpoint),
+        operation.boundary,
+        operation.digest,
+        current
+      )
+      const receipt = await resume.retireCheckpoint(
+        lifecycleIdentity(checkpoint),
+        boundary,
+        () =>
+          token === getAutomationCommandBindings().token &&
+          checkpoint.url === location.href.split('#')[0] &&
+          downloadRecord.writesSettled &&
+          JSON.stringify(nativeOutcomes.snapshot()) === custody &&
+          JSON.stringify([store.loggedUserID, settings]) === configuration
+      )
+      return { schema: 1, state: 'retired' as const, receipt }
+    }
     const result =
       operation.command === 'reconcile'
         ? await nativeOutcomes.reconcileLifecycle(
@@ -243,12 +269,19 @@ export async function runNativeLifecycle(command: {
   }
 }
 
+/** 不需要旧文档或旧命令号；恢复方核对主机意图和不可变 worker 封口。 */
+export function custodyRetirement(taskId: number, boundary: string) {
+  return resume.retiredCheckpoint(taskId, boundary)
+}
+
 /** 旧扩展缺少此入口，编排器必须拒绝启动。 */
 const scope = globalThis as typeof globalThis & {
   __PBD_AUTOMATION_BATCH_CHECKPOINT__?: typeof batchCheckpoint
   __PBD_AUTOMATION_CUSTODY_CHECKPOINT__?: typeof custodyCheckpoint
   __PBD_AUTOMATION_CUSTODY_COMMAND__?: typeof runNativeLifecycle
+  __PBD_AUTOMATION_CUSTODY_RETIREMENT__?: typeof custodyRetirement
 }
 scope.__PBD_AUTOMATION_BATCH_CHECKPOINT__ = batchCheckpoint
 scope.__PBD_AUTOMATION_CUSTODY_CHECKPOINT__ = custodyCheckpoint
 scope.__PBD_AUTOMATION_CUSTODY_COMMAND__ = runNativeLifecycle
+scope.__PBD_AUTOMATION_CUSTODY_RETIREMENT__ = custodyRetirement

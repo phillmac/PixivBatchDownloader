@@ -8,7 +8,7 @@ or make archive completion an admission condition.
 modes preserve tasks, including a completed bitmap before the replacement
 document has rebound its outcome queue. An identical managed result can reuse
 the existing task; changed membership, version or exact bitmap cannot silently
-replace it. Explicit verified task retirement is still required for production.
+replace it. The owning host explicitly retires a verified completed task.
 
 The custody database upgrades additively to version 3. It retains previous copy,
 queue, position and attempt records and adds boundaries. A seal binds the exact
@@ -62,8 +62,27 @@ settings, preparation, native/history writes and document changes still hold.
 Only verified activation/adoption releases the barriers. A seal remains frozen.
 An unrelated failed save or persistence error cannot be cleared by this recovery.
 
-The host lifecycle orchestration, verified native task retirement (a retirement
-seal alone does not delete it), unplanned-startup retry reconciliation, archive
+After a retirement seal, `{command: 'retire', boundary, digest}` uses a fresh
+checkpoint permit. It independently checks the closed worker queue, completed
+position outcomes and frozen producers. One strict native IndexedDB transaction
+compares the exact committed bitmap and every ordered result, writes an immutable
+`resumeControl` retirement receipt, increments the shared writer generation and
+removes only the task's active `taskMeta` index. The receipt retains the original
+metadata as JSON; `taskStates` and all `taskData` chunks remain unchanged. It does
+not remove payloads, history, receipts, worker outcomes or pending archive copies.
+An abort retains the active task and publishes no receipt.
+
+The document stays frozen after retirement. The host verifies the receipt through
+`__PBD_AUTOMATION_CUSTODY_RETIREMENT__(taskId, boundary)`, then uses the existing
+single-use transition to a fresh verified document for the next wave. That query
+also works after document replacement: it rechecks the retained bitmap and the
+streamed digest of every retained result without performing a write. The host
+must bind it to its original intent and independently retained worker seal. A lost
+command reply calls this query; it never resubmits retirement. Missing or changed
+data holds recovery. Native retirement data consumes profile disk space and must
+be included in capacity measurements; there is no expiry or pruning in this path.
+
+The host lifecycle orchestration, unplanned-startup retry reconciliation, archive
 collector and disk controls must still be integrated and tested before deployment.
 No pending-file protection is relaxed by this source change.
 Do not downgrade a profile containing this database to a version-2-only worker;
