@@ -164,8 +164,13 @@ export class CustodyWorker {
       reason = 'wrong-file'
     return this.journal.update(row.copy, (current) => {
       this.bound(current, request, sender)
-      // 与主机确认竞争时，只能保留已经提交的确认。
-      if (current.state === 'acknowledged') return current
+      // 异步查询不能清除期间提交的确认、身份冲突或歧义。
+      if (
+        current.state === 'acknowledged' ||
+        current.reason === 'ambiguous' ||
+        current.reason === 'wrong-file'
+      )
+        return current
       if (reason) return { ...current, state: 'unresolved', reason }
       requireCustody(
         item && (item.state === 'complete' || item.state === 'in_progress'),
@@ -203,16 +208,25 @@ export class CustodyWorker {
       return { ...current, state: 'acknowledged', readyDigest }
     })
     // 不复用旧的 onChanged 成功分支：浏览器完成只证明需要主机检查。
-    await browser.tabs.sendMessage(committed.owner.tab, {
-      msg: 'ppbd_custody_handoff',
-      copy: committed.copy,
-      intentDigest: committed.intentDigest,
-      readyDigest: committed.readyDigest,
-      document: committed.owner.document,
-      diagnostic: committed.owner.diagnostic,
-      noReply: committed.owner.noReply,
-      browserDownloadId: committed.downloadId,
-    })
+    // 提交期间页面可能已替换；浏览器必须只把确认交给原始顶层文档。
+    const target = {
+      frameId: 0,
+      documentId: committed.owner.browserDocument,
+    }
+    await browser.tabs.sendMessage(
+      committed.owner.tab,
+      {
+        msg: 'ppbd_custody_handoff',
+        copy: committed.copy,
+        intentDigest: committed.intentDigest,
+        readyDigest: committed.readyDigest,
+        document: committed.owner.document,
+        diagnostic: committed.owner.diagnostic,
+        noReply: committed.owner.noReply,
+        browserDownloadId: committed.downloadId,
+      },
+      target
+    )
     return committed
   }
 

@@ -34,6 +34,7 @@ function harness() {
           if (args[1] === 'readwrite') {
             h.writes++
             h.strict.push(args[2]?.durability)
+            tx.addEventListener('complete', () => h.onCommit?.())
             if (
               h.abortWrite === h.writes ||
               (h.abortFrom && h.writes >= h.abortFrom)
@@ -56,9 +57,11 @@ function harness() {
     tabs: {
       onRemoved: { addListener: noop },
       onUpdated: { addListener: noop },
-      async sendMessage(tab, message) {
+      async sendMessage(tab, message, options) {
         if (h.deliveryError) throw new Error('lost delivery')
-        h.messages.push({ tab, message })
+        if (options?.documentId && options.documentId !== h.currentDocument)
+          throw new Error('owner unloaded')
+        h.messages.push({ tab, message, options, document: h.currentDocument })
       },
     },
     downloads: {
@@ -145,6 +148,7 @@ function harness() {
     frameId: 0,
     documentId: '12345678-1234-1234-1234-123456789abc',
   }
+  h.currentDocument = h.sender.documentId
   h.identity = {
     queue: '1'.repeat(64),
     position: 7,
@@ -213,6 +217,10 @@ test('actual worker commits intent before one save; completion awaits durable ho
   assert.equal(ack.state, 'acknowledged')
   assert.equal(h.messages[0].message.msg, 'ppbd_custody_handoff')
   assert.equal(h.messages[0].message.copy, saved.copy)
+  assert.deepEqual(structuredClone(h.messages[0].options), {
+    frameId: 0,
+    documentId: h.sender.documentId,
+  })
   assert.ok(h.strict.every((value) => value === 'strict'))
 })
 
@@ -287,6 +295,68 @@ test('a delayed reconciliation cannot erase a committed handoff acknowledgement'
   finish([])
   assert.equal((await read).state, 'acknowledged')
   assert.equal((await h.journal.read(row.copy)).state, 'acknowledged')
+})
+
+for (const reason of ['wrong-file', 'ambiguous'])
+  test(`a delayed successful reconciliation cannot erase a committed ${reason} hold`, async () => {
+    const h = harness(),
+      request = h.request()
+    h.abortFrom = 3
+    await assert.rejects(h.send(request), /abort/i)
+    h.abortFrom = undefined
+    const row = await h.journal.read(request.intent.copy)
+    h.complete()
+    const valid = structuredClone(h.items),
+      search = h.browser.downloads.search
+    let entered, finish
+    const enteredRead = new Promise((resolve) => {
+      entered = resolve
+    })
+    const delayed = new Promise((resolve) => {
+      finish = resolve
+    })
+    h.browser.downloads.search = () => {
+      entered()
+      return delayed
+    }
+    const read = h.send(h.bound(row, 'reconcile'))
+    await enteredRead
+    h.browser.downloads.search = search
+    if (reason === 'wrong-file') h.items[0].filename += '.other'
+    else h.items.push({ ...h.items[0], id: 2 })
+    assert.equal((await h.send(h.bound(row, 'reconcile'))).reason, reason)
+    finish(valid)
+    assert.equal((await read).reason, reason)
+    const retained = await h.journal.read(row.copy)
+    assert.equal(retained.state, 'unresolved')
+    assert.equal(retained.reason, reason)
+    await assert.rejects(
+      h.send(h.bound(row, 'acknowledge', { readyDigest: 'a'.repeat(64) })),
+      /incomplete/
+    )
+    assert.equal(h.messages.length, 0)
+    assert.equal(h.calls.length, 1)
+  })
+
+test('navigation during acknowledgement commit cannot deliver an old handoff to the replacement document', async () => {
+  const h = harness(),
+    row = await h.send(h.request())
+  h.complete()
+  await h.send(h.bound(row, 'reconcile'))
+  h.onCommit = () => {
+    h.currentDocument = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+    h.onCommit = undefined
+  }
+  await assert.rejects(
+    h.send(h.bound(row, 'acknowledge', { readyDigest: 'a'.repeat(64) })),
+    /owner unloaded/
+  )
+  const retained = await h.journal.read(row.copy)
+  assert.equal(retained.state, 'acknowledged')
+  assert.equal(retained.owner.browserDocument, h.sender.documentId)
+  assert.equal(retained.readyDigest, 'a'.repeat(64))
+  assert.equal(h.messages.length, 0)
+  assert.equal(h.calls.length, 1)
 })
 
 test('two identical or different saves, including auxiliary copy, use isolated paths', async () => {
