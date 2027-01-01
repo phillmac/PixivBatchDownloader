@@ -1,5 +1,6 @@
 import { getCrawlRateTelemetry } from '../crawl/CrawlRateClient'
 import { getAutomationQueueIdentity } from './AutomationCommandBindings'
+import { nativeOutcomes } from './NativeOutcomes'
 import {
   configureKnownOverlap,
   getKnownOverlapSnapshot,
@@ -464,6 +465,7 @@ export async function getAutomationStatus() {
       ])
     ),
     durable,
+    custody: nativeOutcomes.snapshot(),
   }
 }
 

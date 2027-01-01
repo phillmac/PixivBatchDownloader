@@ -72,11 +72,8 @@ function harness() {
       },
       async download(options) {
         h.calls.push(options)
-        const rows = await h.journal.page()
-        assert.equal(
-          rows.find((row) => options.filename.includes(row.copy)).state,
-          'creating'
-        )
+        const row = await h.journal.read(options.filename.split('/')[1])
+        assert.equal(row.state, 'creating')
         if (h.onDownload) return h.onDownload(options)
         const id = h.items.length + 1
         h.items.push({
@@ -124,6 +121,9 @@ function harness() {
     './DownloadWorkerDiagnostics': { downloadWorkerDiagnostics: {} },
     './AssetAttemptJournal': {},
   }
+  h.addDependency = (name, value) => {
+    dependencies[name] = value
+  }
   h.restart = () => {
     h.context = vm.createContext({
       indexedDB,
@@ -135,6 +135,8 @@ function harness() {
       console,
       URL,
       setInterval: noop,
+      window: { setTimeout, clearTimeout },
+      crypto: require('node:crypto').webcrypto,
     })
     h.load = diagnosticsLoader(h.context, dependencies)
     h.protocol = h.load('download/CustodyProtocol.ts')
@@ -683,4 +685,300 @@ test('canonical protocol has ASCII escaping and fixed identity fields; rejects u
     () => copyIntent('3'.repeat(32), { ...h.identity, extra: true }),
     /identity fields/
   )
+})
+
+/** 实际 worker 消息和数据库；为独立测试创建全新合成队列。 */
+async function outcomeHarness(total = 80) {
+  const h = harness()
+  const protocol = h.load('download/QueueOutcomeProtocol.ts')
+  h.queue = protocol.outcomeQueue(101, 'a'.repeat(64), total)
+  h.identity.queue = h.queue.queue
+  h.position = () => {
+    const { queue, position, work, page, version } = h.identity
+    return { queue, position, work, page, version }
+  }
+  await h.send({
+    msg: 'ppbd_custody_queue',
+    identity: h.queue,
+    document: '123-456:7',
+  })
+  h.begin = (n = 1, changed = {}) =>
+    h.send({
+      msg: 'ppbd_custody_begin',
+      identity: { ...h.position(), ...changed },
+      attempt: n.toString(16).padStart(32, '0'),
+      diagnostic: 'task-' + n,
+      document: '123-456:7',
+    })
+  h.finish = (reason, n = 1) =>
+    h.send({
+      msg: 'ppbd_custody_outcome',
+      reason,
+      attempt: n.toString(16).padStart(32, '0'),
+      document: '123-456:7',
+    })
+  h.rows = (after) =>
+    h.send({ msg: 'ppbd_custody_outcomes', queue: h.queue.queue, after })
+  h.seal = async (copy = '3'.repeat(32), changed = {}) => {
+    const row = await h.send(h.request(copy, changed))
+    h.complete()
+    await h.send(h.bound(row, 'reconcile'))
+    return h.send(h.bound(row, 'acknowledge', { readyDigest: 'b'.repeat(64) }))
+  }
+  return h
+}
+
+test('pending native attempt survives worker replacement before any GET or save', async () => {
+  const h = await outcomeHarness()
+  const before = await h.begin()
+  assert.equal(before.state, 'pending')
+  assert.equal(h.calls.length, 0)
+  h.restart()
+  const rows = await h.rows()
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].digest, before.digest)
+  assert.equal((await h.begin()).digest, before.digest)
+  await assert.rejects(h.begin(2), /requires reconciliation/)
+  assert.equal(h.calls.length, 0)
+  assert.ok(h.strict.every((value) => value === 'strict'))
+})
+
+test('saved outcome needs host custody, retains repeated originals and sidecars, and is immutable', async () => {
+  const h = await outcomeHarness()
+  await h.begin()
+  await assert.rejects(h.finish('complete'), /lacks custody/)
+  const first = await h.send(h.request())
+  h.complete()
+  await h.send(h.bound(first, 'reconcile'))
+  await assert.rejects(h.finish('complete'), /lacks custody/)
+  await h.send(h.bound(first, 'acknowledge', { readyDigest: 'b'.repeat(64) }))
+  await h.seal('4'.repeat(32))
+  await h.seal('5'.repeat(32), {
+    kind: 'auxiliary',
+    archive_key: 'pixiv/work-meta.json',
+  })
+  const saved = await h.finish('complete')
+  assert.equal(saved.state, 'saved')
+  assert.equal(Object.keys(saved.copies).length, 3)
+  assert.equal(
+    Object.values(saved.copies).filter((copy) => copy.kind === 'original')
+      .length,
+    2
+  )
+  assert.equal((await h.finish('complete')).digest, saved.digest)
+  await assert.rejects(h.finish('duplicate'), /already committed/)
+  await assert.rejects(
+    h.send(h.request('6'.repeat(32))),
+    /attempt changed or completed/
+  )
+  assert.equal(h.calls.length, 3)
+  h.restart()
+  assert.equal((await h.rows())[0].digest, saved.digest)
+  assert.equal((await h.send(h.request())).state, 'acknowledged')
+  assert.equal(h.calls.length, 3)
+})
+
+for (const [reason, expected] of [
+  ['duplicate', 'history-only'],
+  ['404', 'unresolved'],
+  ['cached404', 'unresolved'],
+  ['500', 'unresolved'],
+  ['size', 'filtered'],
+  ['color', 'filtered'],
+  ['widthHeight', 'filtered'],
+  ['excludedType', 'filtered'],
+  ['user-cancelled', 'cancelled'],
+  ['download-failed', 'unresolved'],
+  ['browser-save-failed', 'unresolved'],
+])
+  test('native outcome preserves distinct meaning: ' + reason, async () => {
+    const h = await outcomeHarness()
+    await h.begin()
+    const row = await h.finish(reason)
+    assert.equal(row.state, expected)
+    assert.equal(row.reason, reason)
+    assert.equal(Object.keys(row.copies).length, 0)
+    assert.equal(h.calls.length, 0)
+  })
+
+test('wrong position, page or version cannot receive a copy or rebind an existing position', async () => {
+  for (const change of [
+    { position: 8 },
+    { page: 3 },
+    { version: 'f'.repeat(64) },
+  ]) {
+    const h = await outcomeHarness()
+    await h.begin()
+    await assert.rejects(
+      h.send(h.request('3'.repeat(32), change)),
+      /attempt changed/
+    )
+    assert.equal(h.calls.length, 0)
+    assert.equal((await h.rows())[0].state, 'pending')
+  }
+  const h = await outcomeHarness()
+  await h.begin()
+  await h.finish('download-failed')
+  await assert.rejects(
+    h.begin(2, { version: 'f'.repeat(64) }),
+    /position changed/
+  )
+  await assert.rejects(h.begin(2, { work: '101' }), /position changed/)
+  await assert.rejects(
+    h.begin(2, { position: h.queue.total }),
+    /outside open queue/
+  )
+})
+
+test('new document cannot adopt an outcome queue or commit old results', async () => {
+  const h = await outcomeHarness()
+  await h.begin()
+  const replacement = { ...h.sender, documentId: 'F'.repeat(32) }
+  await assert.rejects(
+    h.send(
+      { msg: 'ppbd_custody_queue', identity: h.queue, document: '123-456:7' },
+      replacement
+    ),
+    /owner changed/
+  )
+  await assert.rejects(
+    h.send(
+      {
+        msg: 'ppbd_custody_outcome',
+        attempt: '1'.padStart(32, '0'),
+        reason: 'duplicate',
+        document: '123-456:7',
+      },
+      replacement
+    ),
+    /owner changed/
+  )
+  assert.equal((await h.rows())[0].state, 'pending')
+})
+
+test('failed outcome commit keeps the durable pending obligation and all acknowledged bytes', async () => {
+  const h = await outcomeHarness()
+  await h.begin()
+  const copy = await h.seal()
+  h.abortWrite = h.writes + 1
+  await assert.rejects(h.finish('complete'), /transaction (?:aborted|failed)/)
+  assert.equal((await h.rows())[0].state, 'pending')
+  assert.equal((await h.journal.read(copy.copy)).readyDigest, copy.readyDigest)
+  assert.equal(h.calls.length, 1)
+})
+
+test('uncertain save is retained separately before a bounded controlled retry', async () => {
+  const h = await outcomeHarness()
+  await h.begin()
+  const copy = await h.send(h.request())
+  await assert.rejects(h.finish('duplicate'), /outstanding copies/)
+  const unresolved = await h.finish('browser-save-failed')
+  assert.equal(unresolved.state, 'unresolved')
+  assert.equal(unresolved.copies[copy.copy].state, 'saving')
+  for (let n = 2; n <= 8; n++) {
+    await h.begin(n)
+    await h.finish('download-failed', n)
+  }
+  await assert.rejects(h.begin(9), /retry budget exhausted/)
+  assert.equal((await h.rows()).length, 8)
+  assert.equal((await h.journal.read(copy.copy)).state, 'saving')
+})
+
+test('outcome pages are bounded and resume without losing the last pending record', async () => {
+  const h = await outcomeHarness()
+  for (let n = 1; n <= 65; n++) {
+    await h.begin(n, { position: n - 1 })
+    if (n < 65) await h.finish('duplicate', n)
+  }
+  const first = await h.rows()
+  assert.equal(first.length, 64)
+  const next = await h.rows(first.at(-1).attempt)
+  assert.equal(next.length, 1)
+  assert.equal(next[0].identity.position, 64)
+  assert.equal(next[0].state, 'pending')
+  assert.equal((await h.rows(next[0].attempt)).length, 0)
+})
+
+test('more than one block of retained handoffs does not exhaust the unsettled-copy budget', async () => {
+  const h = harness()
+  const template = await h.send(h.request())
+  h.complete()
+  await h.send(h.bound(template, 'reconcile'))
+  await h.send(
+    h.bound(template, 'acknowledge', { readyDigest: 'a'.repeat(64) })
+  )
+  for (let n = 1; n <= 501; n++) {
+    const intent = h.protocol.copyIntent(
+      n.toString(16).padStart(32, '0'),
+      h.identity
+    )
+    await h.journal.reserve({
+      copy: intent.copy,
+      intent,
+      intentDigest: h.protocol.custodyDigest(intent),
+      owner: template.owner,
+      state: 'reserved',
+    })
+    await h.journal.update(intent.copy, (row) => ({
+      ...row,
+      state: 'acknowledged',
+      downloadId: n + 1,
+      readyDigest: 'a'.repeat(64),
+    }))
+  }
+  assert.equal((await h.send(h.request('f'.repeat(32)))).state, 'saving')
+  assert.equal(h.calls.length, 2)
+  assert.equal((await h.journal.read(template.copy)).state, 'acknowledged')
+})
+
+test('actual native outcome client binds a version before work and observes committed worker results', async () => {
+  const h = harness()
+  const result = {
+    id: '100_p2',
+    idNum: 100,
+    type: 0,
+    original: 'synthetic-original',
+    ext: 'png',
+    uploadDate: 'synthetic-date',
+  }
+  const store = { result: [result] }
+  h.addDependency('../store/Store', { store })
+  h.addDependency('../setting/Settings', {
+    settings: { imageSize: 'original' },
+  })
+  h.addDependency('./AutomationCommandBindings', {
+    getAutomationQueueIdentity: () => '123-456:7',
+  })
+  h.browser.runtime.sendMessage = (message) => h.send(message)
+  const native = h.load('download/NativeOutcomes.ts').nativeOutcomes
+  assert.equal(
+    native.capture(0, result, () => true),
+    undefined
+  )
+  await native.arm(
+    {
+      taskId: 101,
+      digest: 'a'.repeat(64),
+      total: 1,
+      completed: 0,
+      queueIdentity: '123-456:7',
+    },
+    () => true
+  )
+  const attempt = native.capture(0, result, () => true)
+  await attempt.begin('task-1')
+  assert.equal(native.snapshot().pendingWrites, 0)
+  const copy = await h.send(h.request('3'.repeat(32), attempt.identity))
+  h.complete()
+  await h.send(h.bound(copy, 'reconcile'))
+  await h.send(h.bound(copy, 'acknowledge', { readyDigest: 'b'.repeat(64) }))
+  const saved = await attempt.finish('complete')
+  assert.equal(saved.state, 'saved')
+  assert.equal((await attempt.finish('complete')).digest, saved.digest)
+  assert.equal(h.calls.length, 1)
+  const page = await h.send({
+    msg: 'ppbd_custody_outcomes',
+    queue: native.snapshot().queue,
+  })
+  assert.equal(page[0].identity.version, attempt.identity.version)
 })

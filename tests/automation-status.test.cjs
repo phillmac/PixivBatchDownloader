@@ -222,6 +222,16 @@ function harness(
     (name) => {
       if (name === '../crawl/CrawlGeneration') return generation
       if (name === './Resume') return { resume }
+      if (name === './NativeOutcomes')
+        return {
+          nativeOutcomes: {
+            snapshot: () => ({
+              enabled: false,
+              pendingWrites: 0,
+              failed: false,
+            }),
+          },
+        }
       if (name === '../EVT') return { EVT }
       if (name === '../store/Store') return { store }
       if (name === '../store/States') return { states }
@@ -246,6 +256,12 @@ function harness(
     if (name === './DownloadDiagnostics')
       return { downloadDiagnostics: diagnostics }
     if (name === './Resume') return { resume }
+    if (name === './NativeOutcomes')
+      return {
+        nativeOutcomes: {
+          snapshot: () => ({ enabled: false, pendingWrites: 0, failed: false }),
+        },
+      }
     if (name === '../EVT') return { EVT }
     if (name === '../store/Store') return { store }
     if (name === '../store/States') return { states }
@@ -1285,6 +1301,8 @@ test('Resume status lookup skips IndexedDB when Resume is disabled off Pixiv', a
     if (name === '../store/Store') return { store: {} }
     if (name === '../store/States') return { states: {} }
     if (name === './DownloadStates') return { downloadStates: {} }
+    if (name === './NativeOutcomes')
+      return { nativeOutcomes: { snapshot: () => ({ enabled: false }) } }
     if (name === '../utils/IndexedDB') return { IndexedDB }
     if (name === '../utils/Utils') return { Utils: { isPixiv: () => false } }
     if (name === '../Toast') return { toast: {} }
@@ -1433,6 +1451,7 @@ function createResumeHarness(options = {}) {
       stopCrawl: 'stopCrawl',
       bookmarkModeEnd: 'bookmarkModeEnd',
       clearSavedCrawl: 'clearSavedCrawl',
+      downloadPositionSettled: 'downloadPositionSettled',
       resume: 'resume',
     },
     fire(name) {
@@ -1516,6 +1535,15 @@ function createResumeHarness(options = {}) {
     if (name === '../store/States') return { states }
     if (name === '../store/States') return { states }
     if (name === './DownloadStates') return { downloadStates }
+    if (name === './NativeOutcomes')
+      return {
+        nativeOutcomes: {
+          snapshot: () => ({
+            enabled: options.custodyTask !== undefined,
+            task: options.custodyTask,
+          }),
+        },
+      }
     if (name === '../utils/IndexedDB') return { IndexedDB }
     if (name === '../utils/Utils') return { Utils: { isPixiv: () => true } }
     if (name === '../Toast') return { toast: { success() {} } }
@@ -1569,6 +1597,64 @@ test('Resume status uses metadata summary without cloning taskStates', async () 
   assert.equal(status.total, 50000)
   assert.equal(status.pending, 123)
   assert.equal(h.getCalls.filter(([name]) => name === 'taskStates').length, 0)
+})
+
+test('managed custody stop preserves the exact native task for recovery', async () => {
+  const url = 'https://www.pixiv.net/en/users/1'
+  const h = createResumeHarness({
+    url,
+    custodyTask: 101,
+    metaByUrl: {
+      [url]: {
+        id: 101,
+        url,
+        URLWhenCrawlStart: url,
+        part: 1,
+        date: new Date('2026-10-03T00:00:00Z'),
+        stateSummary: { total: 2, completed: 1, pending: 1, inProgress: 0 },
+      },
+    },
+    statesById: { 101: { id: 101, states: [1, -1] } },
+    dataById: { 1010: { id: 1010, data: [{ id: '1' }, { id: '2' }] } },
+  })
+  await h.resume.ready
+  h.resume.taskId = 101
+  await h.resume.clearData('downloadStop')
+  assert.equal(h.metaByUrl.get(url).id, 101)
+  assert.deepEqual(h.statesById.get(101).states, [1, -1])
+  assert.equal(h.dataById.has(1010), true)
+  assert.equal(h.resume.taskId, 101)
+})
+
+test('late settled skip re-arms native checkpoint persistence after an earlier timer consumed skipDownload', async () => {
+  const url = 'https://www.pixiv.net/en/users/1'
+  const meta = {
+    id: 102,
+    url,
+    URLWhenCrawlStart: url,
+    part: 1,
+    date: new Date(),
+    stateSummary: { total: 2, completed: 0, pending: 1, inProgress: 1 },
+  }
+  const h = createResumeHarness({
+    url,
+    metaByUrl: { [url]: meta },
+    statesById: { 102: { id: 102, states: [0, -1] } },
+  })
+  await h.resume.ready
+  h.resume.taskId = 102
+  h.resume.currentMeta = meta
+  h.downloadStates.states = [0, -1]
+  h.fire('skipDownload')
+  h.intervalCallbacks[0]()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(h.resume.needPutStates, false)
+  h.downloadStates.states = [1, -1]
+  h.fire('downloadPositionSettled')
+  assert.equal(h.resume.needPutStates, true)
+  h.intervalCallbacks[0]()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(Array.from(h.statesById.get(102).states), [1, -1])
 })
 
 test('obsolete Resume restore cannot land after SPA navigation', async () => {

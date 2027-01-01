@@ -9,12 +9,14 @@ import {
   isHex,
   requireCustody,
 } from '../download/CustodyProtocol'
-import { CustodyJournal, CustodyRow } from './CustodyJournal'
+import { CustodyRow } from './CustodyJournal'
+import { QueueOutcomeJournal } from './QueueOutcomeJournal'
+import { OutcomeReason } from '../download/QueueOutcomeProtocol'
 
 /** 只在明确的 custody 消息中使用；旧流程仍由既有 worker 处理。 */
 export class CustodyWorker {
   /** 保存意图与主机确认均经过严格 IndexedDB 事务。 */
-  private journal = new CustodyJournal()
+  private journal = new QueueOutcomeJournal()
   /** 仅用于避免当前 worker 在 downloads.download 尚未返回时过早检查。 */
   private creating = new Set<string>()
 
@@ -243,7 +245,44 @@ export class CustodyWorker {
     )
       return undefined
     return (async () => {
-      this.sender(sender)
+      const documentOwner = this.sender(sender)
+      const owner = { ...documentOwner, document: request.document }
+      if (request.msg === 'ppbd_custody_queue')
+        return this.journal.bindQueue(request.identity, owner)
+      if (request.msg === 'ppbd_custody_begin') {
+        requireCustody(
+          typeof request.attempt === 'string' &&
+            typeof request.diagnostic === 'string',
+          'missing attempt binding'
+        )
+        return this.journal.begin(
+          request.identity,
+          request.attempt,
+          request.diagnostic,
+          owner
+        )
+      }
+      if (request.msg === 'ppbd_custody_outcome') {
+        requireCustody(
+          typeof request.attempt === 'string' &&
+            typeof request.reason === 'string',
+          'missing outcome binding'
+        )
+        // finish 对原因进行封闭枚举验证；不会接受未知字符串作为成功。
+        return this.journal.finish(
+          request.attempt,
+          request.reason as OutcomeReason,
+          owner
+        )
+      }
+      if (request.msg === 'ppbd_custody_outcomes') {
+        requireCustody(
+          typeof request.queue === 'string' &&
+            (request.after === undefined || typeof request.after === 'string'),
+          'invalid outcome page'
+        )
+        return this.journal.outcomes(request.queue, request.after)
+      }
       if (request.msg === 'ppbd_custody_save') return this.save(request, sender)
       if (request.msg === 'ppbd_custody_reconcile')
         return this.reconcile(request, sender)

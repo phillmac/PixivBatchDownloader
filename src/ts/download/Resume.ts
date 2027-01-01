@@ -8,6 +8,7 @@ import { Result } from '../store/StoreType'
 import { IndexedDB } from '../utils/IndexedDB'
 import { Utils } from '../utils/Utils'
 import { toast } from '../Toast'
+import { nativeOutcomes } from './NativeOutcomes'
 
 interface TaskMeta {
   id: number
@@ -286,6 +287,7 @@ class Resume {
       EVT.list.downloadSuccess,
       EVT.list.skipDownload,
       EVT.list.downloadPause,
+      EVT.list.downloadPositionSettled,
     ]
     saveEv.forEach((val) => {
       window.addEventListener(val, () => {
@@ -639,7 +641,18 @@ class Resume {
     }
   }
 
+  /** 完成时清除原生任务；受监督的停止保留恢复数据与独立结果日志。 */
   private async clearData(ev: string) {
+    // 托管 custody 队列停止时仍保留原生恢复数据；最终完成前各位置已经提交结果日志。
+    const custody = nativeOutcomes.snapshot()
+    if (
+      ev === EVT.list.downloadStop &&
+      custody.enabled &&
+      custody.task === this.taskId
+    ) {
+      this.needPutStates = true
+      return
+    }
     // 即使初次保存尚未取得 taskId，也必须先取消本标签页所有排队/进行中的保存。
     this.persistenceGeneration++
     if (!this.taskId) {

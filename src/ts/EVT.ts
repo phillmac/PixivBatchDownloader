@@ -69,6 +69,8 @@ class EVENT {
     downloadError: 'downloadError',
     /** 当一个文件在下载阶段被跳过时触发 */
     skipDownload: 'skipDownload',
+    /** 原生位置的完成屏障结束并更新位图，重新标记 Resume 的待提交状态。 */
+    downloadPositionSettled: 'downloadPositionSettled',
     /** 当浏览器把一个文件保存到本地失败时触发 */
     saveFileError: 'saveFileError',
     /** 当下载的文件传递给浏览器进行保存，并且成功保存之后触发 */
@@ -251,6 +253,7 @@ class EVENT {
       | 'downloadStop'
       | 'saveFileError'
       | 'downloadComplete'
+      | 'downloadPositionSettled'
       | 'pageSwitch'
       | 'resetSettings'
       | 'resetSettingsEnd'

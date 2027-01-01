@@ -131,6 +131,17 @@ class Download {
 
   /** 在下载前检查一些过滤条件，以确认是否应该下载这个文件 */
   private async beforeDownload(arg: downloadArgument) {
+    if (arg.outcome) {
+      try {
+        await arg.outcome.begin(this.diagnosticId)
+      } catch (error) {
+        console.error('原生尝试意图未确认，暂停并保留队列', error)
+        if (this.isCurrent?.() !== false)
+          EVT.fire('requestPauseDownload', { reason: 'native-outcome-failed' })
+        return
+      }
+      if (this.cancel) return
+    }
     downloadDiagnostics.enter(this.diagnosticId, 'preflight')
     // 检查是否是重复文件
     const duplicate = await downloadRecord.checkDeduplication(arg.result)
@@ -459,6 +470,7 @@ class Download {
           )
           progressBar.errorColor(this.progressBarIndex, true)
           this.error = true
+          if (this.isCurrent?.() === false) return
           EVT.fire('downloadError', arg.id)
           // 原生错误处理已接管，此尝试不再发送保存消息。
           downloadDiagnostics.finish(this.diagnosticId, 'global-lease-lost', {
@@ -551,7 +563,9 @@ class Download {
   }
 
   /** 当重试达到最大次数时 */
+  /** 只让仍占有原槽位的尝试派发最终错误；旧实例不能安排新队列重试。 */
   private afterReTryMax(status: number, fileId: string) {
+    if (this.isCurrent?.() === false) return
     const errorMsg = lang.transl(
       '_作品id无法下载带状态码',
       Tools.createWorkLink(fileId),
@@ -737,6 +751,7 @@ class Download {
           })
           this.error = true
           // 转换动图出错时，只要出错 1 次就会暂时跳过它，等下载完其他文件再重试它
+          if (this.isCurrent?.() === false) return null
           EVT.fire('downloadError', result.id)
           // 转换异常已被消费，此尝试不会进入原生文件保存流程。
           downloadDiagnostics.finish(this.diagnosticId, 'conversion-error', {

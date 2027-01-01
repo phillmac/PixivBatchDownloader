@@ -146,13 +146,41 @@ export class CustodyJournal {
   private database?: Promise<IDBDatabase>
 
   /** 仅使用固定数据库/表名，不扫描完整下载历史。 */
-  private open() {
+  protected open() {
     if (!this.database) {
       const opening = new Promise<IDBDatabase>((resolve, reject) => {
         let failed = false
-        const request = indexedDB.open('PPBDLocalCustody', 1)
+        const request = indexedDB.open('PPBDLocalCustody', 2)
         request.onupgradeneeded = () => {
-          request.result.createObjectStore('copies', { keyPath: 'copy' })
+          const db = request.result
+          const copies = db.objectStoreNames.contains('copies')
+            ? request.transaction!.objectStore('copies')
+            : db.createObjectStore('copies', { keyPath: 'copy' })
+          if (!copies.indexNames.contains('state'))
+            copies.createIndex('state', 'state')
+          if (!copies.indexNames.contains('attempt'))
+            copies.createIndex('attempt', [
+              'owner.browserDocument',
+              'owner.document',
+              'owner.diagnostic',
+            ])
+          if (!db.objectStoreNames.contains('queues'))
+            db.createObjectStore('queues', { keyPath: 'queue' })
+          if (!db.objectStoreNames.contains('positions'))
+            db.createObjectStore('positions', { keyPath: 'key' })
+          if (!db.objectStoreNames.contains('attempts')) {
+            const attempts = db.createObjectStore('attempts', {
+              keyPath: 'attempt',
+            })
+            attempts.createIndex('queue', ['identity.queue', 'attempt'], {
+              unique: true,
+            })
+            attempts.createIndex(
+              'owner',
+              ['owner.browserDocument', 'owner.document', 'diagnostic'],
+              { unique: true }
+            )
+          }
         }
         request.onerror = () => {
           failed = true
@@ -252,7 +280,9 @@ export class CustodyJournal {
     )
     const db = await this.open()
     return new Promise((resolve, reject) => {
-      const tx = db.transaction('copies', 'readwrite', { durability: 'strict' })
+      const tx = db.transaction(['copies', 'attempts'], 'readwrite', {
+        durability: 'strict',
+      })
       const store = tx.objectStore('copies')
       let result = { created: false, row }
       const found = store.get(row.copy)
@@ -268,18 +298,57 @@ export class CustodyJournal {
             result = { created: false, row: existing }
             return
           }
-          const count = store.count()
-          count.onsuccess = () => {
+          const registered = tx
+            .objectStore('attempts')
+            .index('owner')
+            .get([
+              row.owner.browserDocument,
+              row.owner.document,
+              row.owner.diagnostic,
+            ])
+          registered.onsuccess = () => {
             try {
-              requireCustody(
-                count.result < custodyLimits.pending,
-                'pending copy limit'
-              )
-              store.add(row)
-              result = { created: true, row }
+              if (registered.result !== undefined) {
+                const attempt = registered.result
+                const { digest, ...payload } = attempt
+                const id = row.intent.identity
+                requireCustody(
+                  digest === custodyDigest(payload) &&
+                    attempt.state === 'pending' &&
+                    attempt.owner.tab === row.owner.tab &&
+                    canonical(attempt.identity) ===
+                      canonical({
+                        queue: id.queue,
+                        position: id.position,
+                        work: id.work,
+                        page: id.page,
+                        version: id.version,
+                      }),
+                  'copy attempt changed or completed'
+                )
+              }
             } catch (error) {
               tx.abort()
               reject(error)
+              return
+            }
+            const count = store.count()
+            count.onsuccess = () => {
+              // 已确认的记录继续保留用于恢复及防止重发，但不占用未交接副本的预算。
+              const acknowledged = store.index('state').count('acknowledged')
+              acknowledged.onsuccess = () => {
+                try {
+                  requireCustody(
+                    count.result - acknowledged.result < custodyLimits.pending,
+                    'pending copy limit'
+                  )
+                  store.add(row)
+                  result = { created: true, row }
+                } catch (error) {
+                  tx.abort()
+                  reject(error)
+                }
+              }
             }
           }
         } catch (error) {

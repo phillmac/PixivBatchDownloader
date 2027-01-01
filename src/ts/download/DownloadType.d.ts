@@ -1,5 +1,7 @@
 import { Result } from '../store/StoreType'
 import { AssetAttempt } from './AssetAttemptEvidence'
+import { NativeOutcomeAttempt } from './NativeOutcomes'
+import { OutcomeReason } from './QueueOutcomeProtocol'
 
 export interface TaskList {
   [id: string]: {
@@ -12,6 +14,10 @@ export interface TaskList {
     run: string
     /** 原生完成屏障只处理一次结果；失败后保留任务，不能因重复消息再次保存。 */
     completion?: 'pending' | 'failed'
+    /** 显式 custody 队列在 GET 前保留本次尝试，并在位图前提交结果。 */
+    outcome?: NativeOutcomeAttempt
+    /** 重复的同类终止通知共享结果，不再次推进或提交。 */
+    outcomeReason?: OutcomeReason
   }
 }
 
@@ -23,6 +29,8 @@ export interface downloadArgument {
   index: number
   progressBarIndex: number
   taskBatch: number
+  /** 普通手动流程保持原状；受监督的 custody 队列需要持久结果屏障。 */
+  outcome?: NativeOutcomeAttempt
 }
 
 // 前台向后台发送的任务信息

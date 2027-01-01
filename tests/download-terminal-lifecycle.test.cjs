@@ -280,6 +280,7 @@ function controller(h) {
     '../download/Download': { Download: h.Download },
     './DownloadCompletion': h.load('download/DownloadCompletion.ts'),
     './AssetVersion': h.load('download/AssetVersion.ts'),
+    './NativeOutcomes': h.load('download/NativeOutcomes.ts'),
   }
   vm.runInContext(
     `(function(require, exports) {${
@@ -417,6 +418,27 @@ test('skip without an advancement listener stays diagnosable; canceled skip is t
     h.events.filter((event) => event.name === 'skipDownload').length,
     1
   )
+})
+
+test('conversion rejection after slot replacement returns null without retiring the new attempt', async () => {
+  const h = harness(),
+    { task, arg } = attempt(h)
+  h.conversionFailure = true
+  let owned = true
+  task.isCurrent = () => owned
+  const conversion = task.convertUgoira(
+    arg.result,
+    new Blob(['zip']),
+    'work.zip'
+  )
+  owned = false
+  assert.equal(await conversion, null)
+  assert.equal(
+    h.events.some((event) => event.name === 'downloadError'),
+    false
+  )
+  assert.equal(h.downloadStates.states[0], 0)
+  assert.equal(h.sent.length, 0)
 })
 
 for (const conversion of ['failure', 'success', 'no-conversion']) {
@@ -1654,6 +1676,220 @@ test('native final position waits for metadata, description and history in order
   assert.equal(h.downloadStates.states[0], 1)
   assert.equal(ctl.activeCount, 0)
   assert.equal(h.events.filter((e) => e.name === 'downloadSuccess').length, 1)
+})
+
+test('native final position also waits for durable custody outcome before success or bitmap cleanup', async () => {
+  const h = harness(),
+    ctl = controller(h),
+    gate = deferred()
+  const reasons = []
+  ctl.taskList.work.outcome = {
+    finish(reason) {
+      reasons.push(reason)
+      return gate.promise
+    },
+  }
+  h.pageListener(pageResult('owned'))
+  h.pageListener(pageResult('owned'))
+  await flush()
+  assert.deepEqual(reasons, ['complete'])
+  assert.equal(h.downloadStates.states[0], 0)
+  assert.equal(
+    h.events.some((e) => e.name === 'downloadSuccess'),
+    false
+  )
+  gate.resolve()
+  await flush()
+  assert.equal(h.downloadStates.states[0], 1)
+  assert.equal(ctl.activeCount, 0)
+  assert.equal(h.events.filter((e) => e.name === 'downloadSuccess').length, 1)
+})
+
+test('failed native custody outcome cannot be reported saved even after committed history', async () => {
+  const h = harness(),
+    ctl = controller(h)
+  let history = 0,
+    writes = 0
+  h.historyCommit = async () => {
+    history++
+  }
+  ctl.taskList.work.outcome = {
+    async finish() {
+      writes++
+      throw new Error('custody commit failed')
+    },
+  }
+  h.pageListener(pageResult('owned'))
+  await flush()
+  assert.equal(history, 1)
+  assert.equal(writes, 1)
+  assert.equal(h.downloadStates.states[0], 0)
+  assert.equal(ctl.pauseReason, 'native-completion-failed')
+  assert.equal(
+    h.events.some((e) => e.name === 'downloadSuccess'),
+    false
+  )
+  h.pageListener(pageResult('owned'))
+  await flush()
+  assert.equal(writes, 1)
+})
+
+for (const reason of ['duplicate', '404', 'cached404', 'size']) {
+  test(
+    'native skip commits its own durable outcome before bitmap advancement: ' +
+      reason,
+    async () => {
+      const h = harness(),
+        ctl = controller(h),
+        gate = deferred(),
+        reasons = []
+      ctl.taskList.work.outcome = {
+        finish(value) {
+          reasons.push(value)
+          return gate.promise
+        },
+      }
+      const data = { id: 'work', diagnosticId: 'owned', reason }
+      h.EVT.fire('skipDownload', data)
+      h.EVT.fire('skipDownload', data)
+      await flush()
+      assert.equal(h.downloadStates.states[0], 0)
+      assert.deepEqual(reasons, [reason])
+      assert.equal(ctl.pause, false)
+      assert.equal(
+        h.events.some((e) => e.name === 'downloadPositionSettled'),
+        false
+      )
+      gate.resolve()
+      await flush()
+      assert.equal(h.downloadStates.states[0], 1)
+      assert.equal(
+        h.events.filter((e) => e.name === 'downloadPositionSettled').length,
+        1
+      )
+      assert.equal(
+        h.events.some((e) => e.name === 'downloadSuccess'),
+        false
+      )
+    }
+  )
+}
+
+test('failed skip persistence retains its native position and prevents follow-on work', async () => {
+  const h = harness(),
+    ctl = controller(h)
+  ctl.taskList.work.outcome = {
+    async finish() {
+      throw new Error('IDB unavailable')
+    },
+  }
+  h.EVT.fire('skipDownload', {
+    id: 'work',
+    diagnosticId: 'owned',
+    reason: '404',
+  })
+  await flush()
+  assert.equal(h.downloadStates.states[0], 0)
+  assert.equal(ctl.activeCount, 1)
+  assert.equal(ctl.pauseReason, 'native-outcome-failed')
+})
+
+test('late outcome commit cannot advance or pause a replacement native slot', async () => {
+  const h = harness(),
+    ctl = controller(h),
+    gate = deferred()
+  ctl.taskList.work.outcome = {
+    finish() {
+      return gate.promise
+    },
+  }
+  h.EVT.fire('skipDownload', {
+    id: 'work',
+    diagnosticId: 'owned',
+    reason: 'duplicate',
+  })
+  const replacement = { ...ctl.taskList.work, completion: undefined }
+  ctl.taskList.work = replacement
+  gate.resolve()
+  await flush()
+  assert.equal(h.downloadStates.states[0], 0)
+  assert.equal(ctl.taskList.work, replacement)
+  assert.equal(ctl.pause, false)
+})
+
+test('stale skip cannot commit an outcome for the replacement attempt at the same position', async () => {
+  const h = harness(),
+    ctl = controller(h)
+  let writes = 0
+  ctl.taskList.work.diagnosticId = 'new-attempt'
+  ctl.taskList.work.outcome = {
+    async finish() {
+      writes++
+    },
+  }
+  h.EVT.fire('skipDownload', {
+    id: 'work',
+    diagnosticId: 'old-attempt',
+    reason: 'duplicate',
+  })
+  await flush()
+  assert.equal(writes, 0)
+  assert.equal(h.downloadStates.states[0], 0)
+  assert.equal(ctl.taskList.work.completion, undefined)
+  assert.equal(ctl.pause, false)
+})
+
+test('browser-save retry does not begin its delay or new instance until uncertainty is durable', async () => {
+  const h = harness(),
+    ctl = controller(h),
+    gate = deferred(),
+    reasons = []
+  ctl.taskList.work.outcome = {
+    finish(reason) {
+      reasons.push(reason)
+      return gate.promise
+    },
+  }
+  let starts = 0
+  ctl.createDownload = () => {
+    starts++
+    return true
+  }
+  const pending = ctl.saveFileError(pageResult('owned').data)
+  await flush()
+  assert.deepEqual(reasons, ['browser-save-failed'])
+  assert.equal(h.sleeps.length, 0)
+  assert.equal(starts, 0)
+  gate.resolve()
+  await flush()
+  assert.equal(h.sleeps.length, 1)
+  h.sleeps[0].resolve()
+  await pending
+  assert.equal(starts, 1)
+  assert.equal(h.downloadStates.states[0], -1)
+})
+
+test('native attempt persistence failure prevents even a history lookup before the first GET', async () => {
+  const h = harness(),
+    { task, arg } = attempt(h)
+  let lookups = 0
+  h.dependencies['./DownloadRecord'].downloadRecord.checkDeduplication =
+    async () => {
+      lookups++
+      return true
+    }
+  arg.outcome = {
+    async begin() {
+      throw new Error('intent unavailable')
+    },
+  }
+  await task.beforeDownload(arg)
+  assert.equal(lookups, 0)
+  assert.equal(h.sent.length, 0)
+  assert.equal(
+    h.events.find((e) => e.name === 'requestPauseDownload').data.reason,
+    'native-outcome-failed'
+  )
 })
 
 for (const stage of ['meta', 'description', 'history']) {
