@@ -182,6 +182,19 @@ class NativeOutcomes {
     }
   }
 
+  /** 未知模式或未绑定的托管队列不能开始；检查发生在原生位图修改之前。 */
+  ready() {
+    const exports = exportCustody.snapshot()
+    return (
+      !this.failed &&
+      !exports.failed &&
+      (exports.mode === 'manual' ||
+        (exports.mode === 'managed' &&
+          !!this.active &&
+          this.active.document === getAutomationQueueIdentity()))
+    )
+  }
+
   /** 不确定的封存使当前绑定失效，保留每份意图供监督器显式恢复。 */
   private async handoff<T>(operation: () => Promise<T>) {
     this.handoffs++
@@ -273,7 +286,7 @@ class NativeOutcomes {
     if (!queue) {
       const exports = exportCustody.snapshot()
       requireCustody(
-        exports.mode !== 'managed' && !exports.failed,
+        exports.mode === 'manual' && !exports.failed,
         'managed native queue was not bound'
       )
       return undefined

@@ -3,6 +3,9 @@ const { createHash } = require('node:crypto')
 const { execFileSync } = require('node:child_process')
 const test = require('node:test')
 const vm = require('node:vm')
+const fs = require('node:fs')
+const path = require('node:path')
+const ts = require('typescript')
 const { IDBFactory, IDBKeyRange } = require('fake-indexeddb')
 const { diagnosticsLoader } = require('./helpers/diagnostics-harness.cjs')
 
@@ -298,6 +301,191 @@ test('prequeue and bound-queue exports use honest identities, including empty au
     assert.equal(h.exports.snapshot().pendingWrites, 0)
     assert.equal(h.exports.snapshot().pendingBytes, 0)
     assert.equal(h.revoked.length, 1)
+  }
+})
+
+test('document exports survive a queue revision while queue exports retain the exact revision', async () => {
+  for (const scope of ['document', 'queue']) {
+    const h = exportHarness()
+    if (scope === 'queue') {
+      await h.exports.prepare()
+      h.exports.bindQueue('c'.repeat(64), h.document)
+    }
+    h.beforeRead = async () => {
+      h.document = '123-456:1'
+    }
+    const saved = h.exports.save(new Blob(['safe']), 'settings.json', () =>
+      assert.fail('legacy')
+    )
+    if (scope === 'document') {
+      await saved
+      assert.equal(h.exports.snapshot().failed, false)
+      assert.equal((await h.journal.read(h.saved.copy)).state, 'acknowledged')
+    } else {
+      await assert.rejects(saved, /changed/)
+      assert.equal(h.exports.snapshot().failed, true)
+      assert.equal(h.revoked.length, 0)
+    }
+    assert.equal(h.saved.owner.document, '123-456:0')
+    assert.equal(h.calls.length, 1)
+  }
+})
+
+/** 真实控制器准备、开始和任务建立入口；仅替换 UI 和实际网络构造器。 */
+function exportReadinessHarness() {
+  const h = exportHarness()
+  h.command = 'command-1'
+  h.result = {
+    id: '100_p2',
+    idNum: 100,
+    type: 0,
+    original: 'synthetic',
+    ext: 'png',
+    uploadDate: 'synthetic',
+  }
+  const store = { result: [h.result] },
+    states = { busy: false },
+    timers = []
+  const bindings = {
+    getAutomationQueueIdentity: () => h.document,
+    getAutomationCommandBindings: () => ({ token: h.command }),
+  }
+  h.addDependency('./AutomationCommandBindings', bindings)
+  h.addDependency('../store/Store', { store })
+  h.addDependency('../setting/Settings', {
+    settings: { imageSize: 'original' },
+  })
+  h.native = h.load('download/NativeOutcomes.ts').nativeOutcomes
+  h.requests = 0
+  h.bitmapWrites = 0
+  const deps = {
+    './ExportCustody': { exportCustody: h.exports },
+    './NativeOutcomes': { nativeOutcomes: h.native },
+    './AutomationCommandBindings': bindings,
+    './ManagedCrawlAutomation': { managedCrawlBlocksDownload: () => false },
+    './AssetVersion': h.load('download/AssetVersion.ts'),
+    '../store/Store': { store },
+    '../store/States': { states },
+    '../setting/Settings': { settings: { autoStartDownload: true } },
+    '../EVT': {
+      EVT: {
+        fire(name) {
+          if (name === 'downloadStart') states.busy = true
+        },
+      },
+    },
+    '../PageType': { pageType: { type: 0, list: { ArtworkSearch: 1 } } },
+    '../MsgBox': { msgBox: { resetOnce() {} } },
+    './DownloadStates': {
+      downloadStates: {
+        init() {
+          h.bitmapWrites++
+        },
+        resume() {
+          h.bitmapWrites++
+        },
+        getFirstDownloadItem: () => 0,
+      },
+    },
+    '../download/Download': {
+      Download: class {
+        constructor() {
+          h.requests++
+        }
+      },
+    },
+    '../Toast': { toast: { show() {}, error() {} } },
+    '../Language': { lang: { transl: (s) => s } },
+    '../Log': { log: { log() {}, warning() {} } },
+    '../Config': { Config: {} },
+  }
+  const source = fs
+    .readFileSync(
+      path.join(__dirname, '../src/ts/download/DownloadControl.ts'),
+      'utf8'
+    )
+    .replace('new DownloadControl()', 'exports.Controller = DownloadControl')
+  const exports = {}
+  vm.runInNewContext(
+    ts.transpileModule(source, {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+      },
+    }).outputText,
+    {
+      exports,
+      require: (key) => deps[key] || {},
+      console,
+      window: { setTimeout: (fn) => timers.push(fn) },
+    }
+  )
+  const ctl = (h.ctl = Object.create(exports.Controller.prototype))
+  Object.assign(ctl, {
+    automationPrepared: false,
+    pause: false,
+    stop: false,
+    activeCount: 0,
+    taskList: {},
+  })
+  for (const method of ['showResultBtns', 'showDownloadArea', 'setDownloaded'])
+    ctl[method] = () => {}
+  ctl.setDownloadThread = () => {
+    ctl.thread = 1
+  }
+  ctl.reset = () => {
+    ctl.pause = ctl.stop = false
+  }
+  h.flush = () => {
+    while (timers.length) timers.shift()()
+  }
+  return h
+}
+
+test('native readiness resolves custody with automatic exports disabled before any bitmap write or GET', async () => {
+  for (const mode of [
+    'manual',
+    'managed',
+    'unavailable',
+    'queue-replaced',
+    'stopped',
+  ]) {
+    const h = exportReadinessHarness()
+    if (mode === 'manual' || mode === 'queue-replaced' || mode === 'stopped')
+      h.preparation = undefined
+    const read = h.browser.storage.local.get
+    let release
+    h.browser.storage.local.get = () =>
+      new Promise((resolve, reject) => {
+        release = () =>
+          mode === 'unavailable'
+            ? reject(new Error('storage unavailable'))
+            : resolve(read())
+      })
+    assert.equal(h.exports.snapshot().mode, 'unknown')
+    assert.throws(() => h.native.capture(0, h.result, () => true), /not bound/)
+    const ready = h.ctl.readyDownload()
+    while (!release) await new Promise((resolve) => setImmediate(resolve))
+    h.ctl.startDownload()
+    h.flush()
+    assert.equal(h.ctl.automationPrepared, false)
+    assert.equal(h.bitmapWrites, 0)
+    assert.equal(h.requests, 0)
+    if (mode === 'queue-replaced') h.document = '123-456:1'
+    if (mode === 'stopped') h.command = 'command-2'
+    release()
+    await ready
+    h.flush()
+    assert.equal(h.bitmapWrites, mode === 'manual' ? 1 : 0)
+    assert.equal(h.requests, mode === 'manual' ? 1 : 0)
+    if (mode === 'managed') {
+      assert.throws(
+        () => h.native.capture(0, h.result, () => true),
+        /not bound/
+      )
+      assert.equal(h.ctl.createDownload(0), false)
+      assert.equal(h.requests, 0)
+    }
   }
 })
 
@@ -1397,10 +1585,7 @@ test('actual native outcome client binds a version before work and observes comm
   })
   h.browser.runtime.sendMessage = (message) => h.send(message)
   const native = h.load('download/NativeOutcomes.ts').nativeOutcomes
-  assert.equal(
-    native.capture(0, result, () => true),
-    undefined
-  )
+  assert.throws(() => native.capture(0, result, () => true), /not bound/)
   await native.arm(
     {
       taskId: 101,

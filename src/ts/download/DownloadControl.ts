@@ -6,6 +6,7 @@ import {
 import { assetVersionKey } from './AssetVersion'
 import { completeDownload } from './DownloadCompletion'
 import { nativeOutcomes } from './NativeOutcomes'
+import { exportCustody } from './ExportCustody'
 import { OutcomeReason } from './QueueOutcomeProtocol'
 import { managedCrawlBlocksDownload } from './ManagedCrawlAutomation'
 import browser from 'webextension-polyfill'
@@ -558,7 +559,7 @@ class DownloadControl {
   }
 
   /** 抓取完毕之后更新状态，并决定是否立即开始下载 */
-  private readyDownload(openPanel = true) {
+  private async readyDownload(openPanel = true) {
     if (managedCrawlBlocksDownload()) return
     if (states.busy) {
       return
@@ -566,6 +567,24 @@ class DownloadControl {
     if (store.result.length === 0) {
       return progressBar.reset(0)
     }
+
+    this.automationPrepared = false
+    const queue = getAutomationQueueIdentity()
+    const command = getAutomationCommandBindings().token
+    try {
+      await exportCustody.resolveMode()
+    } catch (error) {
+      console.error('下载准备无法确认本地保存模式', error)
+      return
+    }
+    if (
+      states.busy ||
+      managedCrawlBlocksDownload() ||
+      queue !== getAutomationQueueIdentity() ||
+      command !== getAutomationCommandBindings().token ||
+      exportCustody.snapshot().failed
+    )
+      return
 
     if (settings.downloadUgoiraFirst) {
       store.resultMeta.sort(Tools.sortUgoiraFirst)
@@ -617,9 +636,10 @@ class DownloadControl {
     }
   }
 
-  // 开始下载
+  /** 准备完成且保存模式已确定后，才允许修改位图和建立下载线程。 */
   private startDownload(end?: number) {
     if (managedCrawlBlocksDownload()) return
+    if (!this.automationPrepared || !nativeOutcomes.ready()) return
     if (states.busy) {
       return toast.error(lang.transl('_当前任务尚未完成'))
     }

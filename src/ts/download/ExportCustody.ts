@@ -141,6 +141,11 @@ export class ExportCustody {
     return preparation
   }
 
+  /** 下载准备也必须读取模式；关闭全部自动导出不能绕过托管保存。 */
+  resolveMode() {
+    return this.track(() => this.mode())
+  }
+
   /** 绑定原生队列之前必须已在空白标签页边界配置本地 custody。 */
   async prepare() {
     try {
@@ -189,7 +194,9 @@ export class ExportCustody {
       const preparation = await this.mode()
       const current = () =>
         !this.failed &&
-        getAutomationQueueIdentity() === document &&
+        (queue
+          ? getAutomationQueueIdentity() === document
+          : getAutomationQueueIdentity().split(':')[0] === documentId) &&
         this.queue === queue
       requireCustody(current(), 'export document changed')
       if (!preparation) {

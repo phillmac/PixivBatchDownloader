@@ -19,8 +19,15 @@ the preparation digest and the actual document token, without fake work/page or
 position IDs. After explicit native queue binding, later exports carry that
 queue's digest too. Original and work-sidecar associations keep their existing
 exact position and asset version. The host pump independently checks both kinds
-against its preparation/document/queue evidence. A queue revision cannot adopt
-outstanding exports; settle the document's exports before import or rebinding.
+against its preparation/document/queue evidence. Document-scoped exports can
+finish across a queue revision in the same actual browser document. Queue-bound
+exports require the exact queue revision. Binding or rebinding still requires
+all outstanding exports to settle; it cannot adopt them into a different queue.
+
+Native readiness resolves the stored custody mode even when every automatic
+export is disabled. Until that bounded read succeeds, no native start can reset
+the bitmap or create a request. Only a positively known manual mode can use the
+unbound legacy path; a managed queue requires explicit native outcome binding.
 
 Settings, JSON/CSV results, logs and description summaries register their entire
 asynchronous generation in the native readiness barrier. Anchor-based exports

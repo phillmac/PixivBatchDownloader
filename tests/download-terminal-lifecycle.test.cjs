@@ -265,6 +265,8 @@ function harness() {
 
 /** 加载真实控制器，仅跳过 UI 构造函数，保留事件和推进/重试实现。 */
 function controller(h) {
+  // 本套件的普通手动下载夹具已确认无托管标记；模式读取另由实际准备入口回归覆盖。
+  h.load('download/ExportCustody.ts').exportCustody.preparation = null
   const source = fs
     .readFileSync(
       path.join(__dirname, '../src/ts/download/DownloadControl.ts'),
