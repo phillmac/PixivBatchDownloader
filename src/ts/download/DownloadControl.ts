@@ -5,6 +5,8 @@ import {
 } from './AutomationCommandBindings'
 import { assetVersionKey } from './AssetVersion'
 import { completeDownload } from './DownloadCompletion'
+import { nativeOutcomes } from './NativeOutcomes'
+import { OutcomeReason } from './QueueOutcomeProtocol'
 import { managedCrawlBlocksDownload } from './ManagedCrawlAutomation'
 import browser from 'webextension-polyfill'
 import { EVT } from '../EVT'
@@ -199,9 +201,22 @@ class DownloadControl {
       // 跳过下载的文件不会触发 downloadSuccess 事件
       const data = ev.detail.data as DonwloadSkipData
       const task = this.taskList[data.id]
+      if (task?.diagnosticId && task.diagnosticId !== data.diagnosticId) return
       if (task?.completion && task.diagnosticId === data.diagnosticId) {
+        if (task.outcome && task.outcomeReason === data.reason) return
         task.completion = 'failed'
         this.pauseDownload('native-completion-failed')
+        return
+      }
+      if (task?.outcome) {
+        void this.settleOutcome(task, data.reason, () => {
+          if (!this.downloadOrSkipAFile(data, true))
+            throw new Error('Native skip advancement rejected')
+          if (data.diagnosticId)
+            downloadDiagnostics.finish(data.diagnosticId, 'skipped', {
+              reason: data.reason,
+            })
+        })
         return
       }
       const advanced = this.downloadOrSkipAFile(data)
@@ -275,6 +290,14 @@ class DownloadControl {
           return
         }
         if (msg.msg === 'download_err' && task.completion) {
+          if (
+            task.outcome &&
+            task.outcomeReason ===
+              (msg.err === 'USER_CANCELED'
+                ? 'user-cancelled'
+                : 'browser-save-failed')
+          )
+            return
           task.completion = 'failed'
           this.pauseDownload('native-completion-failed')
           return
@@ -328,6 +351,13 @@ class DownloadControl {
             )
           )
 
+          const task = this.taskList[msg.data.id]
+          if (task?.outcome) {
+            void this.settleOutcome(task, 'user-cancelled', () =>
+              this.downloadOrSkipAFile(msg.data, true)
+            )
+            return
+          }
           const advanced = this.downloadOrSkipAFile(msg.data)
           if (advanced && msg.data.diagnosticId) {
             downloadDiagnostics.finish(
@@ -699,9 +729,22 @@ class DownloadControl {
     EVT.fire('downloadStop')
   }
 
+  /** 失败也先保留恢复义务；原有有界下载重试仍由控制器决定。 */
   private downloadError(id: string) {
     const task = this.taskList[id]
     if (!task) return
+    if (task.outcome) {
+      void this.settleOutcome(task, 'download-failed', () =>
+        this.retireFailedTask(id, task)
+      )
+      return
+    }
+    this.retireFailedTask(id, task)
+  }
+
+  /** 仅在失败结果持久化之后移除活动槽位，原生位置仍未完成。 */
+  private retireFailedTask(id: string, task: TaskList[string]) {
+    if (this.taskList[id] !== task) return
     delete this.taskList[id]
     this.activeCount--
     this.errorIdList.push(id)
@@ -788,6 +831,14 @@ class DownloadControl {
       })
     }
     const task = this.taskList[data.id]
+    if (task?.outcome) {
+      const recorded = await this.settleOutcome(
+        task,
+        'browser-save-failed',
+        () => {}
+      )
+      if (!recorded) return false
+    }
     await Utils.sleep(3000)
     if (!task || this.taskList[data.id] !== task || this.pause || this.stop)
       return false
@@ -839,6 +890,7 @@ class DownloadControl {
         )
       URL.revokeObjectURL(data.blobURLFront)
       await completeDownload(result, data, current, task.run)
+      if (task.outcome) await task.outcome.finish('complete')
       if (!current()) throw new Error('Download completion ownership changed')
       EVT.fire('downloadSuccess', data)
       if (!current() || !this.downloadOrSkipAFile(data, true))
@@ -859,6 +911,49 @@ class DownloadControl {
     }
   }
 
+  /** 跳过、取消和失败在推进或重试之前持久化；迟到的回复不能作用于新槽位。 */
+  private async settleOutcome(
+    task: TaskList[string],
+    reason: OutcomeReason,
+    settled: () => void | boolean
+  ) {
+    if (task.completion) {
+      if (task.outcomeReason === reason) return false
+      if (task.completion === 'pending') {
+        task.completion = 'failed'
+        this.pauseDownload('native-outcome-failed')
+      }
+      return false
+    }
+    task.completion = 'pending'
+    task.outcomeReason = reason
+    const result = store.result[task.index]
+    const current = () =>
+      result &&
+      !this.stop &&
+      task.completion === 'pending' &&
+      this.taskList[result.id] === task &&
+      store.result[task.index] === result &&
+      getAutomationQueueIdentity() === task.queueIdentity &&
+      assetVersionKey(result) === task.versionDigest &&
+      downloadStates.states[task.index] === 0
+    try {
+      if (!current() || !task.outcome)
+        throw new Error('Native outcome ownership changed')
+      await task.outcome.finish(reason)
+      if (!current()) throw new Error('Native outcome ownership changed')
+      if (settled() === false)
+        throw new Error('Native outcome advancement rejected')
+      return true
+    } catch (error) {
+      task.completion = 'failed'
+      console.error('原生结果未确认，保留未完成位置', error)
+      if (result && this.taskList[result.id] === task)
+        this.pauseDownload('native-outcome-failed')
+      return false
+    }
+  }
+
   /** 在所有完成屏障结束后修改原生位图；跳过仍保留其独立结果事件。 */
   private downloadOrSkipAFile(
     data: DonwloadSuccessData | DonwloadSkipData,
@@ -872,6 +967,7 @@ class DownloadControl {
     try {
       // 更改这个任务状态为“已完成”
       downloadStates.setState(task.index, 1)
+      EVT.fire('downloadPositionSettled')
       delete this.taskList[data.id]
       this.activeCount--
 
@@ -936,6 +1032,18 @@ class DownloadControl {
       }
       this.taskList[workData.id] = task
       this.activeCount++
+      try {
+        task.outcome = nativeOutcomes.capture(
+          index,
+          workData,
+          () => this.taskList[workData.id] === task
+        )
+      } catch (error) {
+        task.completion = 'failed'
+        console.error('原生结果队列绑定失败', error)
+        this.pauseDownload('native-outcome-failed')
+        return false
+      }
       const argument: downloadArgument = {
         isCurrent: () => this.taskList[workData.id] === task,
         id: workData.id,
@@ -943,6 +1051,7 @@ class DownloadControl {
         index: index,
         progressBarIndex: progressBarIndex,
         taskBatch: this.taskBatch,
+        outcome: task.outcome,
       }
 
       // 建立下载

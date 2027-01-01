@@ -6,6 +6,7 @@ import { resume } from './Resume'
 import { store } from '../store/Store'
 import { settings } from '../setting/Settings'
 import { assetVersionFields } from './AssetVersion'
+import { nativeOutcomes } from './NativeOutcomes'
 
 /** 用固定大小分块生成有序文件、账号及版本指纹，避免创建整份结果的 JSON 副本。 */
 async function batchDigest(account: string) {
@@ -41,6 +42,7 @@ async function batchDigest(account: string) {
 
 /** 无写操作；只向隔离上下文提供已提交的、没有活动下载的断点。 */
 export async function batchCheckpoint() {
+  const custody = nativeOutcomes.snapshot()
   const {
     status: s,
     ready,
@@ -63,6 +65,8 @@ export async function batchCheckpoint() {
     settings.bmkAfterDL ||
     !account ||
     !downloadRecord.writesSettled ||
+    custody.pendingWrites !== 0 ||
+    custody.failed ||
     c.busy ||
     c.downloading ||
     c.taskCount !== 0 ||
@@ -85,6 +89,7 @@ export async function batchCheckpoint() {
   const digest = await batchDigest(account)
   if (
     !downloadRecord.writesSettled ||
+    JSON.stringify(custody) !== JSON.stringify(nativeOutcomes.snapshot()) ||
     account !== assetScope(store.loggedUserID) ||
     token !== getAutomationCommandBindings().token ||
     url !== location.href.split('#')[0]
@@ -103,6 +108,7 @@ export async function batchCheckpoint() {
     phase: s.phase,
     reason: c.pauseReason,
     batchEnd: c.batchEnd,
+    custody,
   }
 }
 
