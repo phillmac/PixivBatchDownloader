@@ -1356,6 +1356,461 @@ async function outcomeHarness(total = 80) {
   return h
 }
 
+/** 恢复只切换已封口队列所有者；离线保存仍走真实 worker 与持久事务。 */
+async function boundaryHarness(total = 3) {
+  const h = await outcomeHarness(total)
+  h.document = '123-456:7'
+  h.boundaryId = 0
+  h.boundary = () => (++h.boundaryId).toString(16).padStart(32, '0')
+  h.sealQueue = (bits, purpose = 'restart', id = h.boundary()) =>
+    h.send({
+      msg: 'ppbd_custody_boundary_seal',
+      boundary: id,
+      identity: h.queue,
+      bits,
+      purpose,
+      preparation: h.preparation,
+      document: h.document,
+    })
+  h.readBoundary = (boundary) =>
+    h.send({ msg: 'ppbd_custody_boundary_read', boundary })
+  h.adopt = (boundary, changes = {}, sender = h.sender) =>
+    h.send(
+      {
+        msg: 'ppbd_custody_boundary_adopt',
+        boundary: boundary.boundary,
+        digest: boundary.digest,
+        bits: boundary.bits,
+        preparation: h.preparation,
+        document: h.document,
+        ...changes,
+      },
+      sender
+    )
+  h.beginAt = (position, n) =>
+    h.send({
+      msg: 'ppbd_custody_begin',
+      identity: { ...h.position(), position },
+      attempt: n.toString(16).padStart(32, '0'),
+      diagnostic: 'task-' + n,
+      document: h.document,
+    })
+  h.finishAt = (n, reason) =>
+    h.send({
+      msg: 'ppbd_custody_outcome',
+      reason,
+      attempt: n.toString(16).padStart(32, '0'),
+      document: h.document,
+    })
+  h.saveAt = async (position, n) => {
+    await h.beginAt(position, n)
+    const row = await h.send({
+      ...h.request((100 + n).toString(16).padStart(32, '0'), { position }),
+      diagnostic: 'task-' + n,
+      document: h.document,
+    })
+    h.complete()
+    await h.send(h.bound(row, 'reconcile'))
+    const acknowledged = await h.send(
+      h.bound(row, 'acknowledge', { readyDigest: 'b'.repeat(64) })
+    )
+    await h.finishAt(n, 'complete')
+    return h.release(acknowledged)
+  }
+  h.replaceDocument = (n) => {
+    h.sender = {
+      ...h.sender,
+      tab: { id: 3 + n },
+      documentId: n.toString(16).padStart(32, '0'),
+    }
+    h.currentDocument = h.sender.documentId
+    h.document = `${n}-456:0`
+  }
+  return h
+}
+
+test('two queue adoptions retain exact bits, historic outcomes and released copies while archive work remains', async () => {
+  const h = await boundaryHarness()
+  const digests = []
+  for (let position = 0; position < 3; position++) {
+    await h.saveAt(position, position + 1)
+    const rows = await h.rows()
+    assert.deepEqual(
+      rows.slice(0, position).map((r) => r.digest),
+      digests
+    )
+    digests.push(rows[position].digest)
+    const bits = '1'.repeat(position + 1) + '0'.repeat(2 - position)
+    const boundary = await h.sealQueue(
+      bits,
+      position < 2 ? 'restart' : 'retire'
+    )
+    assert.equal(boundary.bits, bits)
+    await assert.rejects(h.beginAt(0, 20 + position), /open queue/)
+    if (position < 2) {
+      const oldSender = h.sender,
+        oldDocument = h.document
+      h.restart()
+      assert.equal(
+        (await h.readBoundary(boundary.boundary)).digest,
+        boundary.digest
+      )
+      h.replaceDocument(position + 1)
+      const adopted = await h.adopt(boundary)
+      assert.equal(adopted.adopted.document, h.document)
+      assert.equal(adopted.owner.document, oldDocument)
+      assert.equal((await h.adopt(boundary)).digest, boundary.digest)
+      await assert.rejects(
+        h.adopt(boundary, {}, oldSender),
+        /boundary changed|elsewhere/
+      )
+    } else {
+      h.replaceDocument(3)
+      await assert.rejects(h.adopt(boundary), /boundary changed/)
+    }
+  }
+  assert.deepEqual(
+    (await h.rows()).map((r) => r.digest),
+    digests
+  )
+  assert.equal(h.calls.length, 3)
+  assert.equal(
+    h.items.length,
+    3,
+    'no archive deletion or upload is part of adoption'
+  )
+  assert.ok((await h.journal.page()).every((r) => r.state === 'released'))
+})
+
+test('retained interrupted bytes remain unresolved across adoption and a separate successful retry', async () => {
+  const h = await boundaryHarness(2)
+  await h.beginAt(0, 1)
+  const copy = await h.send(h.request('3'.repeat(32), { position: 0 }))
+  const request = h.bound(copy, 'retain_retry', {
+    reason: 'interrupted',
+    recoveryDigest: 'd'.repeat(64),
+  })
+  await assert.rejects(h.send(request), /not safely isolated/)
+  h.items[0].state = 'interrupted'
+  await assert.rejects(
+    h.send({ ...request, reason: 'missing' }),
+    /not safely isolated/
+  )
+  await assert.rejects(
+    h.send(request, { ...h.sender, tab: { id: 9 } }),
+    /owner changed/
+  )
+  const retained = await h.send(request)
+  assert.equal(retained.state, 'retry')
+  assert.equal(
+    h.load('serviceWorker/CustodyJournal.ts').hasLocalHandoff(retained.state),
+    false
+  )
+  assert.equal((await h.send({ msg: 'ppbd_custody_pending' })).length, 0)
+  await assert.rejects(h.finishAt(1, 'complete'), /lacks custody/)
+  const failed = await h.finishAt(1, 'browser-save-failed')
+  assert.equal(failed.state, 'unresolved')
+  assert.equal(failed.copies[copy.copy].recovery, request.recoveryDigest)
+  const boundary = await h.sealQueue('00')
+  h.restart()
+  h.replaceDocument(1)
+  await h.adopt(boundary)
+  await h.saveAt(0, 2)
+  assert.equal(h.items.length, 2)
+  assert.equal(
+    h.items[0].filename,
+    '/downloads/' + h.protocol.copyPath(copy.intent)
+  )
+  assert.notEqual(h.items[0].filename, h.items[1].filename)
+  assert.equal((await h.journal.read(copy.copy)).state, 'retry')
+  assert.equal(
+    (await h.rows()).find((x) => x.attempt === failed.attempt).digest,
+    failed.digest
+  )
+  await h.sealQueue('10')
+})
+
+test('recovery acknowledgement is single-use, survives worker restart and never reissues a save', async () => {
+  const h = harness()
+  const row = await h.send(h.request())
+  h.items[0].state = 'interrupted'
+  await h.send(h.bound(row, 'reconcile'))
+  const request = h.bound(row, 'retain_retry', {
+    reason: 'interrupted',
+    recoveryDigest: 'e'.repeat(64),
+  })
+  // Reconcile writes once, then the strict acknowledgement transaction aborts.
+  h.abortWrite = h.writes + 2
+  await assert.rejects(h.send(request), /abort|transaction failed/i)
+  assert.equal((await h.journal.read(row.copy)).state, 'unresolved')
+  h.abortWrite = undefined
+  const committed = await h.send(request)
+  h.restart()
+  assert.deepEqual(
+    structuredClone(await h.send(h.bound(row, 'read'))),
+    structuredClone(committed)
+  )
+  assert.equal((await h.send(request)).recoveryDigest, request.recoveryDigest)
+  await assert.rejects(
+    h.send({ ...request, recoveryDigest: 'f'.repeat(64) }),
+    /obligation changed/
+  )
+  await h.send(h.request())
+  assert.equal(h.calls.length, 1)
+  assert.equal((await h.send(h.bound(row, 'reconcile'))).state, 'retry')
+  assert.equal((await h.send({ msg: 'ppbd_custody_pending' })).length, 0)
+})
+
+test('a full 10000-position boundary uses bounded records and preserves exact bits and outcomes', async () => {
+  const h = await boundaryHarness(10000)
+  const db = await h.journal.open()
+  const owner = {
+    tab: h.sender.tab.id,
+    browserDocument: h.sender.documentId,
+    document: h.document,
+  }
+  // Seed valid prior terminal records in one transaction; sealing, validation,
+  // hashing and adoption below use the actual production implementation.
+  const outcomes = []
+  await new Promise((resolve, reject) => {
+    const tx = db.transaction(['attempts', 'positions'], 'readwrite', {
+      durability: 'strict',
+    })
+    tx.oncomplete = resolve
+    tx.onabort = tx.onerror = () => reject(tx.error)
+    for (let position = 0; position < 9999; position++) {
+      const identity = { ...h.position(), position }
+      const attempt = (position + 1).toString(16).padStart(32, '0')
+      const row = {
+        schema: 1,
+        attempt,
+        identity,
+        owner,
+        diagnostic: 'seed-' + position,
+        state: 'history-only',
+        reason: 'duplicate',
+        copies: {},
+      }
+      row.digest = h.protocol.custodyDigest(row)
+      tx.objectStore('attempts').add(row)
+      tx.objectStore('positions').add({
+        key: `${h.queue.queue}:${position}`,
+        identity,
+        latest: attempt,
+        attempts: 1,
+      })
+      outcomes.push([position, row.digest])
+    }
+  })
+  const bits = '1'.repeat(9999) + '0'
+  const boundary = await h.sealQueue(bits)
+  let digest = h.protocol.custodyDigest({
+    schema: 1,
+    queue: h.queue.queue,
+    positions: outcomes.length,
+  })
+  for (const [position, outcome] of outcomes)
+    digest = h.protocol.custodyDigest({ previous: digest, position, outcome })
+  assert.equal(boundary.outcomes, digest)
+  assert.equal(boundary.bits, bits)
+  assert.ok(Buffer.byteLength(JSON.stringify(boundary)) < 16384)
+  h.replaceDocument(1)
+  await assert.rejects(
+    h.adopt(boundary, { bits: '0' + '1'.repeat(9999) }),
+    /changed/
+  )
+  assert.equal((await h.adopt(boundary)).bits, bits)
+})
+
+test('same-count bitmap corruption, preparation drift, competing successor and stale boundaries cannot reopen a queue', async () => {
+  const h = await boundaryHarness(2)
+  await h.saveAt(0, 1)
+  const boundary = await h.sealQueue('10')
+  h.replaceDocument(1)
+  for (const change of [
+    { bits: '01' },
+    { digest: 'f'.repeat(64) },
+    { preparation: 'c'.repeat(64) },
+  ])
+    await assert.rejects(h.adopt(boundary, change), /changed/)
+  assert.equal((await h.readBoundary(boundary.boundary)).adopted, undefined)
+  await h.adopt(boundary)
+  const successor = h.sender
+  await h.sealQueue('10')
+  await assert.rejects(h.adopt(boundary), /resealed/)
+  h.replaceDocument(2)
+  await assert.rejects(h.adopt(boundary), /elsewhere|resealed/)
+  assert.equal(
+    (await h.readBoundary(boundary.boundary)).adopted.browserDocument,
+    successor.documentId
+  )
+  assert.equal(h.calls.length, 1)
+})
+
+test('pending attempts, missing outcomes and unhanded copies prevent boundary publication', async () => {
+  for (const condition of [
+    'attempt',
+    'missing-outcome',
+    'saving',
+    'acknowledged',
+  ]) {
+    const h = await boundaryHarness(2)
+    const id = h.boundary()
+    if (condition !== 'missing-outcome') await h.beginAt(0, 1)
+    if (condition === 'saving' || condition === 'acknowledged') {
+      const row = await h.send(h.request('3'.repeat(32), { position: 0 }))
+      if (condition === 'acknowledged') {
+        h.complete()
+        await h.send(h.bound(row, 'reconcile'))
+        await h.send(
+          h.bound(row, 'acknowledge', { readyDigest: 'b'.repeat(64) })
+        )
+        await h.finishAt(1, 'complete')
+      }
+    }
+    await assert.rejects(
+      h.sealQueue(condition === 'missing-outcome' ? '10' : '00', 'restart', id),
+      /pending|lacks outcome/
+    )
+    assert.equal(await h.readBoundary(id), null)
+    assert.equal(
+      (await h.rows()).length,
+      condition === 'missing-outcome' ? 0 : 1
+    )
+  }
+})
+
+test('lost boundary reply is recovered by its exact read and failed commit leaves the queue open', async () => {
+  const h = await boundaryHarness(2)
+  await h.beginAt(0, 1)
+  await h.finishAt(1, 'duplicate')
+  const failed = h.boundary()
+  h.abortFrom = h.writes + 1
+  await assert.rejects(
+    h.sealQueue('10', 'restart', failed),
+    /abort|transaction failed/i
+  )
+  h.abortFrom = undefined
+  assert.equal(await h.readBoundary(failed), null)
+  const id = h.boundary()
+  await assert.rejects(
+    (async () => {
+      await h.sealQueue('10', 'restart', id)
+      throw new Error('lost reply')
+    })(),
+    /lost reply/
+  )
+  const retained = await h.readBoundary(id)
+  assert.equal(retained.bits, '10')
+  assert.equal((await h.sealQueue('10', 'restart', id)).digest, retained.digest)
+  await assert.rejects(h.sealQueue('01', 'restart', id), /collision/)
+})
+
+test('sealed queues reject a new copy and boundary retention has an explicit budget', async () => {
+  const h = await boundaryHarness(1)
+  const limit = h.load('download/QueueOutcomeProtocol.ts').boundaryLimits
+    .records
+  for (let n = 1; n <= limit; n++) {
+    const boundary = await h.sealQueue('0')
+    if (n === 1)
+      await assert.rejects(
+        h.send(h.request('3'.repeat(32), { position: 0 })),
+        /sealed queue/
+      )
+    h.replaceDocument(n)
+    await h.adopt(boundary)
+  }
+  await assert.rejects(h.sealQueue('0'), /budget exhausted/)
+  assert.equal(h.calls.length, 0)
+})
+
+test('custody database upgrade preserves existing v2 copies and queue ownership', async () => {
+  const h = harness()
+  const identity = h
+    .load('download/QueueOutcomeProtocol.ts')
+    .outcomeQueue(101, 'a'.repeat(64), 80)
+  const owner = {
+    tab: h.sender.tab.id,
+    browserDocument: h.sender.documentId,
+    document: '123-456:7',
+  }
+  const request = h.request()
+  const row = {
+    copy: request.intent.copy,
+    intent: request.intent,
+    intentDigest: h.protocol.custodyDigest(request.intent),
+    owner: {
+      ...owner,
+      id: '100_p2',
+      diagnostic: request.diagnostic,
+      noReply: false,
+      blobURL: request.blobURL,
+    },
+    state: 'reserved',
+  }
+  const queue = { queue: identity.queue, identity, owner, closed: false }
+  await new Promise((resolve, reject) => {
+    const opened = h.factory.open('PPBDLocalCustody', 2)
+    opened.onupgradeneeded = () => {
+      const db = opened.result
+      const copies = db.createObjectStore('copies', { keyPath: 'copy' })
+      copies.createIndex('state', 'state')
+      copies.createIndex('attempt', [
+        'owner.browserDocument',
+        'owner.document',
+        'owner.diagnostic',
+      ])
+      db.createObjectStore('queues', { keyPath: 'queue' })
+      db.createObjectStore('positions', { keyPath: 'key' })
+      const attempts = db.createObjectStore('attempts', { keyPath: 'attempt' })
+      attempts.createIndex('queue', ['identity.queue', 'attempt'], {
+        unique: true,
+      })
+      attempts.createIndex(
+        'owner',
+        ['owner.browserDocument', 'owner.document', 'diagnostic'],
+        { unique: true }
+      )
+    }
+    opened.onerror = () => reject(opened.error)
+    opened.onsuccess = () => {
+      const db = opened.result,
+        tx = db.transaction(['copies', 'queues'], 'readwrite', {
+          durability: 'strict',
+        })
+      tx.objectStore('copies').add(row)
+      tx.objectStore('queues').add(queue)
+      tx.oncomplete = () => {
+        db.close()
+        resolve()
+      }
+      tx.onabort = () => reject(tx.error)
+    }
+  })
+  assert.deepEqual(
+    structuredClone(await h.journal.read(row.copy)),
+    structuredClone(row)
+  )
+  assert.deepEqual(
+    structuredClone(
+      await h.send({
+        msg: 'ppbd_custody_queue',
+        identity,
+        document: owner.document,
+      })
+    ),
+    structuredClone(queue)
+  )
+  assert.equal(
+    await h.send({
+      msg: 'ppbd_custody_boundary_read',
+      boundary: 'f'.repeat(32),
+    }),
+    null
+  )
+  assert.equal(h.calls.length, 0)
+})
+
 test('pending native attempt survives worker replacement before any GET or save', async () => {
   const h = await outcomeHarness()
   const before = await h.begin()

@@ -36,9 +36,11 @@ export interface CustodyRow {
     | 'unresolved'
     | 'acknowledged'
     | 'released'
+    | 'retry'
   downloadId?: number
   readyDigest?: string
   handoffDigest?: string
+  recoveryDigest?: string
   reason?:
     | 'create-unacknowledged'
     | 'missing'
@@ -65,6 +67,7 @@ export function validateCustodyRow(value: unknown): CustodyRow {
         'downloadId',
         'readyDigest',
         'handoffDigest',
+        'recoveryDigest',
         'reason',
       ].includes(key)
     ),
@@ -108,6 +111,7 @@ export function validateCustodyRow(value: unknown): CustodyRow {
       'unresolved',
       'acknowledged',
       'released',
+      'retry',
     ].includes(row.state),
     'unknown copy state'
   )
@@ -130,7 +134,7 @@ export function validateCustodyRow(value: unknown): CustodyRow {
     'unknown uncertainty'
   )
   requireCustody(
-    row.state !== 'unresolved' || row.reason !== undefined,
+    !['unresolved', 'retry'].includes(row.state) || row.reason !== undefined,
     'missing uncertainty'
   )
   requireCustody(
@@ -146,6 +150,13 @@ export function validateCustodyRow(value: unknown): CustodyRow {
       (row.handoffDigest === undefined ||
         row.handoffDigest === custodyDigest(handoffRecord(row))),
     'unbound archive release'
+  )
+  requireCustody(
+    (row.state === 'retry') === (row.recoveryDigest !== undefined) &&
+      (row.state !== 'retry' ||
+        (isHex(row.recoveryDigest) &&
+          (row.reason === 'missing' || row.reason === 'interrupted'))),
+    'unbound recovery obligation'
   )
   requireCustody(
     new TextEncoder().encode(JSON.stringify(row)).length <=
@@ -192,7 +203,7 @@ export class CustodyJournal {
     if (!this.database) {
       const opening = new Promise<IDBDatabase>((resolve, reject) => {
         let failed = false
-        const request = indexedDB.open('PPBDLocalCustody', 2)
+        const request = indexedDB.open('PPBDLocalCustody', 3)
         request.onupgradeneeded = () => {
           const db = request.result
           const copies = db.objectStoreNames.contains('copies')
@@ -208,6 +219,12 @@ export class CustodyJournal {
             ])
           if (!db.objectStoreNames.contains('queues'))
             db.createObjectStore('queues', { keyPath: 'queue' })
+          if (!db.objectStoreNames.contains('boundaries')) {
+            const boundaries = db.createObjectStore('boundaries', {
+              keyPath: 'boundary',
+            })
+            boundaries.createIndex('queue', 'identity.queue')
+          }
           if (!db.objectStoreNames.contains('positions'))
             db.createObjectStore('positions', { keyPath: 'key' })
           if (!db.objectStoreNames.contains('attempts')) {
@@ -383,7 +400,7 @@ export class CustodyJournal {
     )
     const db = await this.open()
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(['copies', 'attempts'], 'readwrite', {
+      const tx = db.transaction(['copies', 'attempts', 'queues'], 'readwrite', {
         durability: 'strict',
       })
       const store = tx.objectStore('copies')
@@ -436,25 +453,71 @@ export class CustodyJournal {
               reject(error)
               return
             }
-            const count = store.count()
-            count.onsuccess = () => {
-              // 已确认的记录继续保留用于恢复及防止重发，但不占用未交接副本的预算。
-              const acknowledged = store.index('state').count('acknowledged')
-              acknowledged.onsuccess = () => {
-                const released = store.index('state').count('released')
-                released.onsuccess = () => {
-                  try {
-                    requireCustody(
-                      count.result - acknowledged.result - released.result <
-                        custodyLimits.pending,
-                      'pending copy limit'
-                    )
-                    store.add(row)
-                    result = { created: true, row }
-                  } catch (error) {
-                    tx.abort()
-                    reject(error)
+            const reserve = () => {
+              const count = store.count()
+              count.onsuccess = () => {
+                // 已确认的记录继续保留用于恢复及防止重发，但不占用未交接副本的预算。
+                const acknowledged = store.index('state').count('acknowledged')
+                acknowledged.onsuccess = () => {
+                  const released = store.index('state').count('released')
+                  released.onsuccess = () => {
+                    try {
+                      requireCustody(
+                        Number.isSafeInteger(count.result),
+                        'invalid copy count'
+                      )
+                      const retries = store.index('state').count('retry')
+                      retries.onsuccess = () => {
+                        try {
+                          requireCustody(
+                            count.result -
+                              acknowledged.result -
+                              released.result -
+                              retries.result <
+                              custodyLimits.pending,
+                            'pending copy limit'
+                          )
+                          store.add(row)
+                          result = { created: true, row }
+                        } catch (error) {
+                          tx.abort()
+                          reject(error)
+                        }
+                      }
+                    } catch (error) {
+                      tx.abort()
+                      reject(error)
+                    }
                   }
+                }
+              }
+            }
+            const identity = row.intent.identity
+            const queueId =
+              isAssetCopy(identity) || identity.scope === 'queue'
+                ? identity.queue
+                : undefined
+            if (!queueId) reserve()
+            else {
+              const queue = tx.objectStore('queues').get(queueId)
+              queue.onsuccess = () => {
+                try {
+                  requireCustody(
+                    queue.result === undefined || queue.result.closed === false,
+                    'copy after sealed queue'
+                  )
+                  if (queue.result !== undefined)
+                    requireCustody(
+                      queue.result.owner.tab === row.owner.tab &&
+                        queue.result.owner.browserDocument ===
+                          row.owner.browserDocument &&
+                        queue.result.owner.document === row.owner.document,
+                      'copy queue owner changed'
+                    )
+                  reserve()
+                } catch (error) {
+                  tx.abort()
+                  reject(error)
                 }
               }
             }

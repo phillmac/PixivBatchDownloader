@@ -9,6 +9,9 @@ import { IndexedDB } from '../utils/IndexedDB'
 import { Utils } from '../utils/Utils'
 import { toast } from '../Toast'
 import { nativeOutcomes } from './NativeOutcomes'
+import { exportCustody } from './ExportCustody'
+import { boundaryLimits } from './QueueOutcomeProtocol'
+import { requireCustody } from './CustodyProtocol'
 
 interface TaskMeta {
   id: number
@@ -38,6 +41,7 @@ interface SaveSnapshot {
   date: Date
   generation: number
   sharedGeneration: number
+  writeRevision: number
 }
 
 interface PendingSaveRequest {
@@ -49,9 +53,13 @@ interface PendingSaveRequest {
 
 // 断点续传。恢复未完成的下载
 class Resume {
+  /** 初始化失败保留给显式读取方，同时避免事件入口产生未处理拒绝。 */
   constructor() {
     this.IDB = new IndexedDB()
     this.ready = this.init()
+    void this.ready.catch((error: unknown) =>
+      console.error('原生恢复初始化失败，保留现有断点', error)
+    )
   }
 
   private IDB: IndexedDB
@@ -80,6 +88,10 @@ class Resume {
   private needPutStates = false // 指示是否需要更新存储的下载状态
   /** 当前活动持久化任务的元数据；清除/切换所有权时必须同步失效。 */
   private currentMeta: TaskMeta | null = null
+  /** 托管结果发生替换时同步封锁位图写入，直到精确快照重新取得所有权。 */
+  private managedStateWritesBlocked = false
+  /** 异步精确核对不能为后来替换的队列重新开放旧任务的位图写入。 */
+  private managedWriteRevision = 0
   /** 每次恢复尝试递增；用于阻止旧 SPA 路由的异步恢复落地。 */
   private restoreGeneration = 0
   /** Tombstones deleted task ids so async reads issued before deletion cannot reclaim ownership. */
@@ -95,6 +107,9 @@ class Resume {
     if (!Utils.isPixiv()) {
       return
     }
+
+    // 新文档尚未绑定队列时，也不能按普通模式过期清理已有托管断点。
+    await exportCustody.resolveMode()
 
     await this.initDB()
     await this.ensureControlRecord()
@@ -161,6 +176,7 @@ class Resume {
   /** 只在批次边界读取整份状态。事务提交后逐项比对，不能只相信完成数。 */
   public async committedStates(id: number) {
     await this.ready
+    if (this.managedStateWritesBlocked) return null
     const [meta, saved] = (await this.IDB.getMany([
       { storeName: this.metaName, key: id },
       { storeName: this.statesName, key: id },
@@ -277,8 +293,16 @@ class Resume {
     for (const ev of evs) {
       window.addEventListener(ev, async () => {
         // 抓取中不保存部分队列；完成后和导入后的空闲编辑仍可续传。
-        if (ev === EVT.list.resultChange && states.busy) return
-        this.saveData(store.URLWhenCrawlStart || this.getURL())
+        if (ev === EVT.list.resultChange && states.busy) {
+          if (this.fenceManagedStateWrites()) EVT.fire('requestPauseDownload')
+          return
+        }
+        void this.saveData(store.URLWhenCrawlStart || this.getURL()).catch(
+          (error: unknown) => {
+            console.error('原生断点保存失败，保留现有任务', error)
+            EVT.fire('requestPauseDownload')
+          }
+        )
       })
     }
 
@@ -374,6 +398,7 @@ class Resume {
 
     this.taskId = meta.id
     this.currentMeta = meta
+    this.managedStateWritesBlocked = false
     store.crawlCompleteTime = meta.date
     store.URLWhenCrawlStart = this.normalizeURL(
       meta.URLWhenCrawlStart || restoreUrl
@@ -388,7 +413,19 @@ class Resume {
   /** 指示保存队列当前是否有一个快照正在写入 IndexedDB。 */
   private saveDataDraining = false
 
+  /** 在首次异步读取之前撤回托管位图写许可；拒绝替换不会恢复这个许可。 */
+  private fenceManagedStateWrites() {
+    if (this.legacyCleanupAllowed()) return false
+    this.managedStateWritesBlocked = true
+    this.managedWriteRevision++
+    this.restoreGeneration++
+    this.restorePending = false
+    return true
+  }
+
+  /** 替换核对期间不能让定时器把新队列的位图写入旧任务。 */
   private async saveData(url = this.getURL()) {
+    this.fenceManagedStateWrites()
     const normalizedUrl = this.normalizeURL(url)
     const generation = this.persistenceGeneration
     const sharedGeneration = await this.getSharedGeneration()
@@ -440,6 +477,7 @@ class Resume {
             date: new Date(store.crawlCompleteTime),
             generation: request.generation,
             sharedGeneration: request.sharedGeneration,
+            writeRevision: this.managedWriteRevision,
           }
           await this.saveDataInner(snapshot)
           request.waiters.forEach(({ resolve }) => resolve())
@@ -455,6 +493,7 @@ class Resume {
     }
   }
 
+  /** 托管队列不替换现有断点；完全相同的重复保存只读取原记录。 */
   private async saveDataInner(snapshot: SaveSnapshot) {
     if (snapshot.generation !== this.persistenceGeneration) return
     const taskData = (await this.IDB.get(
@@ -464,6 +503,22 @@ class Resume {
     )) as TaskMeta | null
 
     if (taskData) {
+      if (!this.legacyCleanupAllowed()) {
+        requireCustody(
+          await this.sameSavedSnapshot(taskData, snapshot),
+          'managed native checkpoint requires explicit retirement'
+        )
+        if (
+          snapshot.generation === this.persistenceGeneration &&
+          snapshot.writeRevision === this.managedWriteRevision &&
+          this.getURL() === snapshot.url
+        ) {
+          this.taskId = taskData.id
+          this.currentMeta = taskData
+          this.managedStateWritesBlocked = false
+        }
+        return
+      }
       this.invalidateTaskOwnership(taskData.id)
       await this.deleteTaskRecords(taskData)
     }
@@ -513,13 +568,67 @@ class Resume {
     // 仅当页面仍属于这份队列时，把后续下载进度 checkpoint 的所有权交给它。
     if (
       this.normalizeURL(store.URLWhenCrawlStart || this.getURL()) ===
-      snapshot.URLWhenCrawlStart
+        snapshot.URLWhenCrawlStart &&
+      snapshot.writeRevision === this.managedWriteRevision
     ) {
       this.taskId = taskId
       this.currentMeta = metaData
+      this.managedStateWritesBlocked = false
     }
 
     log.success(lang.transl('_已保存抓取结果'), 'saveCrawlResult')
+  }
+
+  /** 只在实际替换事件中读取本队列；相同数量不足以证明幂等。 */
+  private async sameSavedSnapshot(meta: TaskMeta, snapshot: SaveSnapshot) {
+    requireCustody(
+      Number.isSafeInteger(meta.part) &&
+        meta.part > 0 &&
+        meta.part <= boundaryLimits.positions &&
+        snapshot.results.length <= boundaryLimits.positions,
+      'managed native snapshot budget'
+    )
+    const ids = this.createIdList(meta.id, meta.part)
+    const values = await this.IDB.getMany([
+      { storeName: this.metaName, key: meta.id },
+      { storeName: this.statesName, key: meta.id },
+      ...ids.map((id) => ({ storeName: this.dataName, key: id })),
+    ])
+    const current = values[0] as TaskMeta | null,
+      saved = values[1] as TaskStates | null
+    if (
+      !current ||
+      JSON.stringify(current) !== JSON.stringify(meta) ||
+      !saved ||
+      saved.id !== meta.id ||
+      saved.states.length !== snapshot.states.length ||
+      saved.states.some((bit, i) => bit !== snapshot.states[i])
+    )
+      return false
+    let offset = 0
+    for (let part = 0; part < ids.length; part++) {
+      const chunk = values[part + 2] as TaskData | null
+      if (!chunk || chunk.id !== ids[part] || !Array.isArray(chunk.data))
+        return false
+      for (const item of chunk.data) {
+        if (
+          offset >= snapshot.results.length ||
+          JSON.stringify(item) !== JSON.stringify(snapshot.results[offset++])
+        )
+          return false
+      }
+    }
+    return offset === snapshot.results.length
+  }
+
+  /** 未知模式和恢复前的托管文档都不能调用普通删除路径。 */
+  private legacyCleanupAllowed() {
+    const mode = exportCustody.snapshot()
+    return (
+      mode.mode === 'manual' &&
+      !mode.failed &&
+      !nativeOutcomes.snapshot().enabled
+    )
   }
 
   // 存储抓取结果。结果数组和任务 URL 在排队 saveData 时已快照，避免后续抓取污染。
@@ -593,7 +702,11 @@ class Resume {
       }
       if (this.needPutStates) {
         // 初次保存尚未提交时没有有效所有权；保留标记，等 currentMeta 建立后再写最新状态。
-        if (!this.currentMeta || this.currentMeta.id !== this.taskId) {
+        if (
+          this.managedStateWritesBlocked ||
+          !this.currentMeta ||
+          this.currentMeta.id !== this.taskId
+        ) {
           return
         }
         const statesData = {
@@ -603,10 +716,7 @@ class Resume {
         // 如果此时本次任务已经完成，就不进行保存了
         if (
           downloadStates.downloadedCount() === store.result.length &&
-          !(
-            nativeOutcomes.snapshot().enabled &&
-            nativeOutcomes.snapshot().task === this.taskId
-          )
+          this.legacyCleanupAllowed()
         ) {
           this.needPutStates = false
           return
@@ -650,8 +760,7 @@ class Resume {
   /** 受监督队列在完成和停止时都保留原生任务，等待监督器显式核对并退役。 */
   private async clearData(ev: string) {
     // 完成事件可能先于自动日志交接；不删除最后一份原生恢复数据。
-    const custody = nativeOutcomes.snapshot()
-    if (custody.enabled && custody.task === this.taskId) {
+    if (!this.legacyCleanupAllowed()) {
       this.needPutStates = true
       return
     }
@@ -676,8 +785,9 @@ class Resume {
     }
   }
 
-  // 清除过期的数据
+  /** 过期清理只用于已确认的普通配置，不移除等待恢复或退役的托管任务。 */
   private async clearExired() {
+    if (!this.legacyCleanupAllowed()) return
     // 数据的过期时间，设置为 30 天。30*24*60*60*1000
     const expiryTime = 2592000000
 
@@ -700,7 +810,7 @@ class Resume {
     const callback = (item: IDBCursorWithValue | null) => {
       if (item) {
         const data = item.value as TaskMeta
-        if (nowTime - data.id > expiryTime) {
+        if (nowTime - data.id > expiryTime && this.legacyCleanupAllowed()) {
           // 先释放内存 ownership，再以一个跨表事务删除完整任务。
           this.invalidateTaskOwnership(data.id)
           void this.deleteTaskRecords(data)
@@ -756,8 +866,12 @@ class Resume {
     return arr
   }
 
-  // 清空已保存的抓取结果
+  /** 普通批量清除不能替代托管队列的逐队列退役核对。 */
   private async clearSavedCrawl() {
+    if (!this.legacyCleanupAllowed()) {
+      log.warning('受监督任务需先完成恢复与退役核对，断点已保留')
+      return
+    }
     this.restoreGeneration++
     this.persistenceGeneration++
     this.restorePending = false

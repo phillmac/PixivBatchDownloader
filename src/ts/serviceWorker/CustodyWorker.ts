@@ -150,7 +150,12 @@ export class CustodyWorker {
     sender: browser.Runtime.MessageSender
   ) {
     const row = this.bound(await this.row(request), request, sender)
-    if (hasLocalHandoff(row.state) || this.creating.has(row.copy)) return row
+    if (
+      hasLocalHandoff(row.state) ||
+      row.state === 'retry' ||
+      this.creating.has(row.copy)
+    )
+      return row
     if (row.reason === 'ambiguous' || row.reason === 'wrong-file') return row
     const path = copyPath(row.intent)
     const items = await browser.downloads.search(
@@ -183,6 +188,7 @@ export class CustodyWorker {
       // 异步查询不能清除期间提交的确认、身份冲突或歧义。
       if (
         hasLocalHandoff(current.state) ||
+        current.state === 'retry' ||
         current.reason === 'ambiguous' ||
         current.reason === 'wrong-file'
       )
@@ -199,6 +205,33 @@ export class CustodyWorker {
       }
       delete next.reason
       return next
+    })
+  }
+
+  /** 主机已封存关闭的残留与恢复义务；绝不把该状态当作 saved 或删除许可。 */
+  private async retainRetry(
+    request: Record<string, unknown>,
+    sender: browser.Runtime.MessageSender
+  ) {
+    requireCustody(isHex(request.recoveryDigest), 'missing recovery digest')
+    const recoveryDigest = request.recoveryDigest
+    const row = await this.reconcile(request, sender)
+    return this.journal.update(row.copy, (current) => {
+      this.bound(current, request, sender)
+      requireCustody(
+        !this.creating.has(current.copy) &&
+          (current.state === 'unresolved' || current.state === 'retry') &&
+          current.reason === request.reason &&
+          current.reason === row.reason &&
+          (current.reason === 'missing' || current.reason === 'interrupted'),
+        'copy is not safely isolated'
+      )
+      requireCustody(
+        current.recoveryDigest === undefined ||
+          current.recoveryDigest === recoveryDigest,
+        'recovery obligation changed'
+      )
+      return { ...current, state: 'retry', recoveryDigest }
     })
   }
 
@@ -280,6 +313,35 @@ export class CustodyWorker {
     return (async () => {
       const documentOwner = this.sender(sender)
       const owner = { ...documentOwner, document: request.document }
+      if (request.msg === 'ppbd_custody_boundary_read')
+        return this.journal.boundary(request.boundary)
+      if (
+        request.msg === 'ppbd_custody_boundary_seal' ||
+        request.msg === 'ppbd_custody_boundary_adopt'
+      ) {
+        const stored = await browser.storage.local.get(custodyPreparationKey)
+        const preparation = validatePreparation(stored[custodyPreparationKey])
+        requireCustody(
+          preparation && preparation === request.preparation,
+          'boundary preparation changed'
+        )
+        return request.msg === 'ppbd_custody_boundary_seal'
+          ? this.journal.sealBoundary(
+              request.boundary,
+              request.identity,
+              request.bits,
+              request.purpose,
+              preparation,
+              owner
+            )
+          : this.journal.adoptBoundary(
+              request.boundary,
+              request.digest,
+              request.bits,
+              preparation,
+              owner
+            )
+      }
       if (request.msg === 'ppbd_custody_queue')
         return this.journal.bindQueue(request.identity, owner)
       if (request.msg === 'ppbd_custody_begin') {
@@ -323,6 +385,8 @@ export class CustodyWorker {
         return this.acknowledge(request, sender)
       if (request.msg === 'ppbd_custody_release')
         return this.release(request, sender)
+      if (request.msg === 'ppbd_custody_retain_retry')
+        return this.retainRetry(request, sender)
       if (request.msg === 'ppbd_custody_read')
         return this.bound(await this.row(request), request, sender)
       if (

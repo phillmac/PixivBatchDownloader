@@ -2,13 +2,18 @@ import {
   canonical,
   custodyDigest,
   custodyLimits,
-  isBrowserDocument,
   isAssetCopy,
   isHex,
   requireCustody,
 } from '../download/CustodyProtocol'
 import {
   OutcomePosition,
+  OutcomeOwner,
+  QueueBoundary,
+  boundaryLimits,
+  validateBoundaryBits,
+  validateQueueBoundary,
+  validateOutcomeOwner,
   OutcomeQueue,
   OutcomeReason,
   OutcomeStatus,
@@ -19,13 +24,6 @@ import {
   validateOutcomeQueue,
 } from '../download/QueueOutcomeProtocol'
 import { CustodyJournal, validateCustodyRow } from './CustodyJournal'
-
-/** 浏览器提供的文档身份与原生队列代次同时绑定，不接受新文档自动认领。 */
-export interface OutcomeOwner {
-  tab: number
-  browserDocument: string
-  document: string
-}
 
 /** 每个原生尝试先持久化 pending；崩溃后仍保留明确的恢复义务。 */
 export interface QueueAttempt {
@@ -43,6 +41,7 @@ export interface QueueAttempt {
       state: string
       kind: 'original' | 'auxiliary'
       ready?: string
+      recovery?: string
     }
   >
   digest: string
@@ -62,24 +61,6 @@ interface PositionRow {
   identity: OutcomePosition
   attempts: number
   latest: string
-}
-
-/** 验证文档身份；与 worker 的单份副本所有权使用同样规则。 */
-export function validateOutcomeOwner(value: unknown): OutcomeOwner {
-  const row = outcomeFields(value, 'browserDocument,document,tab')
-  requireCustody(
-    Number.isSafeInteger(row.tab) &&
-      Number(row.tab) >= 0 &&
-      isBrowserDocument(row.browserDocument) &&
-      typeof row.document === 'string' &&
-      /^[0-9:-]{1,200}$/.test(row.document),
-    'invalid outcome owner'
-  )
-  return {
-    tab: Number(row.tab),
-    browserDocument: row.browserDocument,
-    document: row.document,
-  }
 }
 
 /** 精确读取绑定；不把损坏的历史记录当成空队列。 */
@@ -145,6 +126,8 @@ function attemptRow(value: unknown): QueueAttempt {
         isHex(copy, 32) &&
           isHex(proof.intent) &&
           (proof.ready === undefined || isHex(proof.ready)) &&
+          (proof.recovery === undefined || isHex(proof.recovery)) &&
+          (proof.state === 'retry') === (proof.recovery !== undefined) &&
           [
             'reserved',
             'creating',
@@ -153,15 +136,18 @@ function attemptRow(value: unknown): QueueAttempt {
             'unresolved',
             'acknowledged',
             'released',
+            'retry',
           ].includes(proof.state) &&
           ['original', 'auxiliary'].includes(proof.kind),
         'invalid outcome copy'
       )
       outcomeFields(
         proof,
-        proof.ready === undefined
-          ? 'intent,kind,state'
-          : 'intent,kind,ready,state'
+        proof.recovery !== undefined
+          ? 'intent,kind,recovery,state'
+          : proof.ready === undefined
+            ? 'intent,kind,state'
+            : 'intent,kind,ready,state'
       )
     }
     if (row.state === 'saved')
@@ -417,6 +403,9 @@ export class QueueOutcomeJournal extends CustodyJournal {
                       kind: id.kind,
                       state: copy.state,
                       ...(copy.readyDigest ? { ready: copy.readyDigest } : {}),
+                      ...(copy.recoveryDigest
+                        ? { recovery: copy.recoveryDigest }
+                        : {}),
                     }
                   }
                   requireCustody(
@@ -468,6 +457,244 @@ export class QueueOutcomeJournal extends CustodyJournal {
             done(rows.map(attemptRow))
           }
         )
+      }
+    )
+  }
+
+  /** 有界读取单个封口；丢失写回执时只查此记录，不重发生命周期命令。 */
+  async boundary(id: unknown) {
+    requireCustody(isHex(id, 32), 'invalid boundary id')
+    return this.transaction<QueueBoundary | null>(
+      ['boundaries'],
+      'readonly',
+      (tx, done, read) => {
+        read(tx.objectStore('boundaries').get(id), (value) =>
+          done(value === undefined ? null : validateQueueBoundary(value))
+        )
+      }
+    )
+  }
+
+  /** 已释放副本可继续上传；已隔离残留保留恢复义务，其余状态仍阻止重启。 */
+  private accountedCopies(
+    tx: IDBTransaction,
+    read: (request: IDBRequest, next: (value: unknown) => void) => void,
+    done: () => void
+  ) {
+    const copies = tx.objectStore('copies'),
+      states = copies.index('state')
+    read(copies.count(), (total) =>
+      read(states.count('released'), (released) =>
+        read(states.count('retry'), (retries) => {
+          requireCustody(
+            typeof released === 'number' &&
+              typeof retries === 'number' &&
+              total === released + retries,
+            'local copy handoff still pending'
+          )
+          done()
+        })
+      )
+    )
+  }
+
+  /** 关闭队列后旧文档不能再开始尝试；仅核对本队列最新结果，不扫描全部历史。 */
+  async sealBoundary(
+    id: unknown,
+    value: unknown,
+    bits: unknown,
+    purpose: unknown,
+    preparation: unknown,
+    suppliedOwner: unknown
+  ) {
+    const identity = validateOutcomeQueue(value),
+      owner = validateOutcomeOwner(suppliedOwner)
+    requireCustody(
+      isHex(id, 32) && isHex(preparation),
+      'invalid boundary intent'
+    )
+    validateBoundaryBits(identity, bits, purpose)
+    const intent = {
+      schema: 1 as const,
+      boundary: id,
+      identity,
+      owner,
+      preparation,
+      bits,
+      purpose: purpose as QueueBoundary['purpose'],
+    }
+    return this.transaction<QueueBoundary>(
+      ['queues', 'positions', 'attempts', 'copies', 'boundaries'],
+      'readwrite',
+      (tx, done, read) => {
+        const boundaries = tx.objectStore('boundaries'),
+          queues = tx.objectStore('queues')
+        read(boundaries.get(id), (existing) => {
+          if (existing !== undefined) {
+            const previous = validateQueueBoundary(existing)
+            const { outcomes, digest, adopted, ...original } = previous
+            requireCustody(
+              !adopted && canonical(original) === canonical(intent),
+              'boundary intent collision'
+            )
+            done(previous)
+            return
+          }
+          read(queues.get(identity.queue), (value) => {
+            const queue = queueRow(value, identity, owner)
+            requireCustody(!queue.closed, 'queue already sealed')
+            read(boundaries.index('queue').count(identity.queue), (count) => {
+              requireCustody(
+                typeof count === 'number' && count < boundaryLimits.records,
+                'boundary budget exhausted'
+              )
+              this.accountedCopies(tx, read, () => {
+                read(
+                  tx
+                    .objectStore('positions')
+                    .getAll(
+                      IDBKeyRange.bound(
+                        identity.queue + ':',
+                        identity.queue + ':\uffff'
+                      ),
+                      identity.total + 1
+                    ),
+                  (value) => {
+                    requireCustody(
+                      Array.isArray(value) && value.length <= identity.total,
+                      'invalid boundary positions'
+                    )
+                    const positions = new Map<number, PositionRow>()
+                    for (const item of value) {
+                      outcomeFields(item, 'attempts,identity,key,latest')
+                      const row = item as PositionRow,
+                        position = validateOutcomePosition(row.identity)
+                      requireCustody(
+                        position.queue === identity.queue &&
+                          position.position < identity.total &&
+                          row.key ===
+                            `${identity.queue}:${position.position}` &&
+                          !positions.has(position.position) &&
+                          Number.isSafeInteger(row.attempts) &&
+                          row.attempts > 0 &&
+                          row.attempts <= outcomeLimits.attempts &&
+                          isHex(row.latest, 32),
+                        'changed boundary position'
+                      )
+                      positions.set(position.position, row)
+                    }
+                    for (let i = 0; i < bits.length; i++)
+                      requireCustody(
+                        bits[i] !== '1' || positions.has(i),
+                        'completed position lacks outcome'
+                      )
+                    const outcomes: Array<[number, string]> = []
+                    const publish = () => {
+                      if (outcomes.length !== positions.size) return
+                      outcomes.sort((a, b) => a[0] - b[0])
+                      // 每步只散列固定大小记录，10,000 个位置也不放宽单记录限制。
+                      let digest = custodyDigest({
+                        schema: 1,
+                        queue: identity.queue,
+                        positions: positions.size,
+                      })
+                      for (const [position, outcome] of outcomes)
+                        digest = custodyDigest({
+                          previous: digest,
+                          position,
+                          outcome,
+                        })
+                      const payload = { ...intent, outcomes: digest }
+                      const boundary = validateQueueBoundary({
+                        ...payload,
+                        digest: custodyDigest(payload),
+                      })
+                      queues.put({ ...queue, closed: true })
+                      boundaries.add(boundary)
+                      done(boundary)
+                    }
+                    if (!positions.size) publish()
+                    for (const [position, row] of positions)
+                      read(
+                        tx.objectStore('attempts').get(row.latest),
+                        (value) => {
+                          const attempt = attemptRow(value)
+                          requireCustody(
+                            canonical(attempt.identity) ===
+                              canonical(row.identity) &&
+                              attempt.state !== 'pending',
+                            'pending or changed boundary attempt'
+                          )
+                          outcomes.push([position, attempt.digest])
+                          publish()
+                        }
+                      )
+                  }
+                )
+              })
+            })
+          })
+        })
+      }
+    )
+  }
+
+  /** 原封口的位图和摘要必须完全一致；只把开放权限转给一个新文档。 */
+  async adoptBoundary(
+    id: unknown,
+    digest: unknown,
+    bits: unknown,
+    preparation: unknown,
+    suppliedOwner: unknown
+  ) {
+    requireCustody(
+      isHex(id, 32) && isHex(digest) && isHex(preparation),
+      'invalid adoption intent'
+    )
+    const owner = validateOutcomeOwner(suppliedOwner)
+    return this.transaction<QueueBoundary>(
+      ['queues', 'boundaries', 'copies'],
+      'readwrite',
+      (tx, done, read) => {
+        const boundaries = tx.objectStore('boundaries'),
+          queues = tx.objectStore('queues')
+        read(boundaries.get(id), (value) => {
+          const boundary = validateQueueBoundary(value)
+          requireCustody(
+            boundary.digest === digest &&
+              boundary.bits === bits &&
+              boundary.preparation === preparation &&
+              boundary.purpose === 'restart' &&
+              boundary.owner.browserDocument !== owner.browserDocument,
+            'adoption boundary changed'
+          )
+          read(queues.get(boundary.identity.queue), (value) => {
+            const queue = queueRow(
+              value,
+              boundary.identity,
+              boundary.adopted || boundary.owner
+            )
+            if (boundary.adopted) {
+              requireCustody(
+                !queue.closed &&
+                  canonical(boundary.adopted) === canonical(owner),
+                'queue already adopted elsewhere or resealed'
+              )
+              done(boundary)
+              return
+            }
+            requireCustody(queue.closed, 'queue not sealed')
+            this.accountedCopies(tx, read, () => {
+              const adopted = validateQueueBoundary({
+                ...boundary,
+                adopted: owner,
+              })
+              queues.put({ ...queue, owner, closed: false })
+              boundaries.put(adopted)
+              done(adopted)
+            })
+          })
+        })
       }
     )
   }
