@@ -109,7 +109,9 @@ function lifecycleHarness(options = {}) {
       runtime: {
         ...h.browser.runtime,
         sendMessage: async (request) => {
-          const read = request.msg.endsWith('_read')
+          const read =
+            request.msg.endsWith('_read') ||
+            request.msg === 'ppbd_custody_attempt_capacity'
           ;(read ? f.reads : f.writes).push(request.msg)
           await f.beforeSend?.(request)
           const row = await h.send(request, sender)
@@ -931,7 +933,7 @@ function harness() {
           transaction = db.transaction.bind(db)
         db.transaction = (...args) => {
           const tx = transaction(...args)
-          if (args[1] === 'readwrite') {
+          if (args[1] === 'readwrite' && !h.seedingCapacity) {
             h.writes++
             h.strict.push(args[2]?.durability)
             tx.addEventListener('complete', () => h.onCommit?.())
@@ -994,7 +996,9 @@ function harness() {
             .filter((item) =>
               query.id !== undefined
                 ? item.id === query.id
-                : new RegExp(query.filenameRegex).test(item.filename)
+                : query.state !== undefined
+                  ? item.state === query.state
+                  : new RegExp(query.filenameRegex).test(item.filename)
             )
             .slice(0, query.limit)
         )
@@ -1016,6 +1020,9 @@ function harness() {
             ...(h.recovery === undefined
               ? {}
               : { ppbdCustodyRecoveryV1: h.recovery }),
+            ...(h.capacityGrant === undefined
+              ? {}
+              : { ppbdCustodyCapacityGrantV1: h.capacityGrant }),
           }
         },
         async set() {},
@@ -1090,7 +1097,37 @@ function harness() {
     document: row.owner.document,
     ...extra,
   })
-  h.send = (request, sender = h.sender) => h.listeners.at(-1)(request, sender)
+  // Existing cases get an explicit synthetic ample grant, outside their fault
+  // transaction numbering. Capacity tests disable this fixture and install via
+  // the actual private worker API. No grant is renewed on worker replacement.
+  h.ensureCapacity = async () => {
+    if (h.noCapacityFixture || h.capacitySeeded) return
+    if (!h.capacitySeeding)
+      h.capacitySeeding = (async () => {
+        h.seedingCapacity = true
+        try {
+          await h.journal.installCapacity({
+            schema: 1,
+            grant: 'e'.repeat(32),
+            preparation: 'a'.repeat(64),
+            previous: null,
+            bytes: 2 ** 50,
+            copies: 1000000,
+          })
+          h.capacitySeeded = true
+        } finally {
+          h.seedingCapacity = false
+        }
+      })().finally(() => {
+        h.capacitySeeding = undefined
+      })
+    await h.capacitySeeding
+  }
+  h.send = async (request, sender = h.sender) => {
+    if (['ppbd_custody_save', 'ppbd_custody_begin'].includes(request.msg))
+      await h.ensureCapacity()
+    return h.listeners.at(-1)(request, sender)
+  }
   h.release = (row) =>
     h.send(
       h.bound(row, 'release', {
@@ -2265,6 +2302,407 @@ async function outcomeHarness(total = 80, registered = true) {
   return h
 }
 
+/** Budget tests use the production private worker entry and real IndexedDB. */
+async function capacityHarness(bytes, copies) {
+  const h = await outcomeHarness()
+  h.noCapacityFixture = true
+  h.capacityProtocol = h.load('download/CustodyCapacityProtocol.ts')
+  h.install = async (change = {}) => {
+    const current = await h.context.__PBD_CUSTODY_CAPACITY__.read()
+    h.capacityGrant = {
+      schema: 1,
+      grant: 'd'.repeat(32),
+      preparation: h.preparation,
+      previous: current?.digest ?? null,
+      bytes,
+      copies,
+      ...change,
+    }
+    return h.context.__PBD_CUSTODY_CAPACITY__.install()
+  }
+  h.budget = () => h.context.__PBD_CUSTODY_CAPACITY__.read()
+  h.reservation = (n = 1, sender = h.sender) =>
+    h.send(
+      {
+        msg: 'ppbd_custody_attempt_capacity',
+        attempt: n.toString(16).padStart(32, '0'),
+        document: '123-456:7',
+      },
+      sender
+    )
+  return h
+}
+
+test('missing storage grant cannot register an attempt or call browser save', async () => {
+  const h = await capacityHarness(0, 0)
+  assert.equal(await h.budget(), null)
+  await assert.rejects(h.begin(), /outcome record/)
+  await assert.rejects(h.send(h.request()), /outcome record/)
+  assert.equal((await h.rows()).length, 0)
+  assert.equal(h.calls.length, 0)
+  assert.equal((await h.journal.page()).length, 0)
+})
+
+test('native attempts reserve their full bounded writes before GET and persist a denied attempt separately', async () => {
+  const h = await capacityHarness(0, 0),
+    { attemptCapacity } = h.capacityProtocol
+  await h.install(attemptCapacity)
+  await h.begin()
+  const first = await h.reservation()
+  assert.equal(first.granted, true)
+  assert.equal(first.heldBytes, attemptCapacity.bytes)
+  assert.equal((await h.begin()).state, 'pending')
+  assert.equal((await h.budget()).heldBytes, attemptCapacity.bytes)
+  await h.begin(2, { position: 8 })
+  assert.equal((await h.reservation(2)).granted, false)
+  await assert.rejects(
+    h.send({
+      ...h.request('9'.repeat(32), { position: 8 }),
+      diagnostic: 'task-2',
+    }),
+    /attempt capacity unavailable/
+  )
+  await assert.rejects(h.finish('duplicate', 2), /unfunded/)
+  await assert.rejects(h.finish('storage-deferred'), /not denied/)
+  await assert.rejects(
+    h.reservation(1, { ...h.sender, documentId: 'f'.repeat(32) }),
+    /owner/
+  )
+  assert.equal((await h.finish('storage-deferred', 2)).state, 'unresolved')
+  assert.equal((await h.budget()).heldBytes, attemptCapacity.bytes)
+  await h.finish('duplicate')
+  assert.equal((await h.budget()).heldBytes, 0)
+  assert.equal((await h.budget()).spentBytes, 0)
+  assert.equal(h.calls.length, 0)
+})
+
+test('saved original, repeated copy and sidecar stay charged after handoff and worker replacement', async () => {
+  const h = await capacityHarness(0, 0),
+    { attemptCapacity, copyCapacity } = h.capacityProtocol
+  await h.install(attemptCapacity)
+  await h.begin()
+  for (const [copy, kind] of [
+    ['3', 'original'],
+    ['4', 'original'],
+    ['5', 'auxiliary'],
+  ]) {
+    const row = await h.seal(copy.repeat(32), { kind })
+    await h.release(row)
+  }
+  await h.finish('complete')
+  const state = await h.budget()
+  assert.equal(state.heldBytes, 0)
+  assert.equal(state.spentCopies, 3)
+  assert.equal(state.spentBytes, 3 * copyCapacity(3))
+  h.items.length = 0 // Independently archived or retained elsewhere; never a refund signal.
+  h.restart()
+  assert.equal((await h.budget()).digest, state.digest)
+  const old = await h.send(h.request())
+  assert.equal(old.state, 'released')
+  assert.equal(h.calls.length, 3)
+  assert.equal((await h.budget()).digest, state.digest)
+  assert.equal(
+    (await h.context.__PBD_CUSTODY_CAPACITY__.install()).digest,
+    state.digest
+  )
+  await h.begin(2, { position: 8 })
+  assert.equal((await h.reservation(2)).granted, false)
+  await h.finish('storage-deferred', 2)
+  await h.install({ ...attemptCapacity, grant: 'c'.repeat(32) })
+  await h.begin(3, { position: 8 })
+  assert.equal((await h.reservation(3)).granted, true)
+  assert.equal((await h.rows()).length, 3)
+  assert.equal((await h.journal.page()).length, 3)
+})
+
+for (const limit of ['bytes', 'copies'])
+  test(
+    'direct auxiliary writes debit the actual persistent ' + limit + ' budget',
+    async () => {
+      const h = await capacityHarness(0, 0),
+        { copyCapacity } = h.capacityProtocol
+      await h.install({
+        bytes: limit === 'bytes' ? copyCapacity(3) : copyCapacity(3) * 10,
+        copies: limit === 'copies' ? 1 : 10,
+      })
+      // A document export has no native attempt to refund later.
+      const exportIdentity = {
+        scope: 'document',
+        preparation: h.preparation,
+        document: '123-456',
+        kind: 'auxiliary',
+        archive_key: 'exports/results.json',
+        bytes: 3,
+        sha256: h.identity.sha256,
+      }
+      const request = {
+        ...h.request(),
+        intent: h.protocol.copyIntent('3'.repeat(32), exportIdentity),
+        noReply: true,
+      }
+      const row = await h.send(request)
+      const spent = await h.budget()
+      assert.equal(spent.spentBytes, copyCapacity(3))
+      assert.equal((await h.send(request)).copy, row.copy)
+      assert.equal((await h.budget()).digest, spent.digest)
+      await assert.rejects(
+        h.send({
+          ...request,
+          intent: h.protocol.copyIntent('4'.repeat(32), exportIdentity),
+        }),
+        /copy capacity unavailable/
+      )
+      assert.equal(h.calls.length, 1)
+      assert.equal((await h.journal.page()).length, 1)
+    }
+  )
+
+test('grant renewal refuses pending attempts, unsettled copies, stale digests and changed grant IDs', async () => {
+  const h = await capacityHarness(0, 0),
+    { attemptCapacity } = h.capacityProtocol
+  const initial = await h.install(attemptCapacity)
+  await h.begin()
+  await assert.rejects(
+    h.install({ ...attemptCapacity, grant: 'c'.repeat(32) }),
+    /predecessor|pending/
+  )
+  const ack = await h.seal()
+  await h.finish('complete')
+  await assert.rejects(
+    h.install({ ...attemptCapacity, grant: 'c'.repeat(32) }),
+    /unsettled copies/
+  )
+  await h.release(ack)
+  await assert.rejects(
+    h.install({
+      ...attemptCapacity,
+      grant: 'c'.repeat(32),
+      previous: initial.digest,
+    }),
+    /predecessor/
+  )
+  await assert.rejects(
+    h.install({
+      ...attemptCapacity,
+      grant: 'd'.repeat(32),
+      previous: null,
+      bytes: 1,
+    }),
+    /collision/
+  )
+  const current = await h.budget()
+  const next = await h.install({ ...attemptCapacity, grant: 'c'.repeat(32) })
+  assert.equal(next.grant.previous, current.digest)
+  assert.equal(next.spentBytes, 0)
+  assert.equal((await h.journal.read(ack.copy)).state, 'released')
+})
+
+for (const kind of ['active-save', 'recovery', 'wrong-preparation'])
+  test('private storage grant refuses ' + kind, async () => {
+    const h = await capacityHarness(0, 0)
+    if (kind === 'active-save') h.items.push({ id: 99, state: 'in_progress' })
+    if (kind === 'recovery') h.recovery = { schema: 1 }
+    await assert.rejects(
+      h.install(
+        kind === 'wrong-preparation' ? { preparation: 'f'.repeat(64) } : {}
+      ),
+      /capacity/
+    )
+    assert.equal(await h.budget(), null)
+    assert.equal(h.calls.length, 0)
+  })
+
+test('lost grant acknowledgement is resolved by a read without refilling consumed bytes', async () => {
+  const h = await capacityHarness(0, 0),
+    { attemptCapacity } = h.capacityProtocol
+  const get = h.browser.storage.local.get
+  let reads = 0
+  h.browser.storage.local.get = async (...args) => {
+    if (++reads === 2) throw new Error('lost post-commit acknowledgement')
+    return get(...args)
+  }
+  await assert.rejects(h.install(attemptCapacity), /post-commit/)
+  const committed = await h.budget()
+  assert.equal(committed.grant.grant, 'd'.repeat(32))
+  h.browser.storage.local.get = get
+  await h.begin()
+  assert.equal((await h.budget()).heldBytes, attemptCapacity.bytes)
+  // Even an accidental replay of the same immutable intent cannot reset usage.
+  assert.equal(
+    (await h.context.__PBD_CUSTODY_CAPACITY__.install()).heldBytes,
+    attemptCapacity.bytes
+  )
+})
+
+test('attempt and capacity changes commit atomically, including failed finalization', async () => {
+  const h = await capacityHarness(0, 0),
+    { attemptCapacity } = h.capacityProtocol
+  const initial = await h.install(attemptCapacity)
+  h.abortWrite = h.writes + 1
+  await assert.rejects(h.begin(), /abort|transaction failed/i)
+  assert.equal((await h.budget()).digest, initial.digest)
+  assert.equal((await h.rows()).length, 0)
+  h.abortWrite = undefined
+  await h.begin()
+  const reserved = await h.budget()
+  h.abortWrite = h.writes + 1
+  await assert.rejects(h.finish('duplicate'), /abort|transaction failed/i)
+  assert.equal((await h.budget()).digest, reserved.digest)
+  assert.equal((await h.rows())[0].state, 'pending')
+  h.abortWrite = undefined
+  await h.finish('duplicate')
+  assert.equal((await h.budget()).heldBytes, 0)
+})
+
+test('concurrent native attempts cannot both spend the same last reservation', async () => {
+  const h = await capacityHarness(0, 0),
+    { attemptCapacity } = h.capacityProtocol
+  await h.install(attemptCapacity)
+  await Promise.all([h.begin(1, { position: 1 }), h.begin(2, { position: 2 })])
+  const results = await Promise.all([h.reservation(1), h.reservation(2)])
+  assert.equal(results.filter((r) => r.granted).length, 1)
+  assert.equal((await h.budget()).heldBytes, attemptCapacity.bytes)
+  assert.equal((await h.rows()).length, 2)
+  assert.equal(h.calls.length, 0)
+})
+
+test('storage deferral cannot satisfy a completed bitmap position at restart', async () => {
+  const h = await capacityHarness(0, 0)
+  await h.install()
+  await h.begin()
+  await h.finish('storage-deferred')
+  const request = {
+    msg: 'ppbd_custody_boundary_seal',
+    boundary: 'f'.repeat(32),
+    identity: h.queue,
+    preparation: h.preparation,
+    document: '123-456:7',
+    purpose: 'restart',
+  }
+  const wrong = Array(h.queue.total).fill('0')
+  wrong[h.identity.position] = '1'
+  await assert.rejects(
+    h.send({ ...request, bits: wrong.join('') }),
+    /deferred position/
+  )
+  assert.equal(
+    await h.send({
+      msg: 'ppbd_custody_boundary_read',
+      boundary: request.boundary,
+    }),
+    null
+  )
+  const seal = await h.send({ ...request, bits: '0'.repeat(h.queue.total) })
+  assert.equal(seal.bits, '0'.repeat(h.queue.total))
+  assert.equal(h.calls.length, 0)
+})
+
+test('GET readiness rejects a missing or corrupted grant despite a valid reservation row', async () => {
+  for (const corrupt of [false, true]) {
+    const h = await capacityHarness(0, 0),
+      { attemptCapacity } = h.capacityProtocol
+    await h.install(attemptCapacity)
+    await h.begin()
+    const current = await h.budget(),
+      db = await h.journal.open()
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('capacity', 'readwrite', {
+        durability: 'strict',
+      })
+      if (corrupt) tx.objectStore('capacity').put({ ...current, heldBytes: 0 })
+      else tx.objectStore('capacity').delete('current')
+      tx.oncomplete = resolve
+      tx.onabort = () => reject(tx.error)
+    })
+    await assert.rejects(
+      h.reservation(),
+      /missing outcome record|digest changed/
+    )
+    assert.equal(h.calls.length, 0)
+    assert.equal((await h.rows())[0].state, 'pending')
+  }
+})
+
+test('uncertain browser save retains its debit and unused reservation alone is refunded', async () => {
+  const h = await capacityHarness(0, 0),
+    { attemptCapacity, copyCapacity } = h.capacityProtocol
+  await h.install(attemptCapacity)
+  await h.begin()
+  h.onDownload = async () => {
+    throw new Error('browser save acknowledgement unavailable')
+  }
+  await assert.rejects(h.send(h.request()), /acknowledgement/)
+  await h.finish('browser-save-failed')
+  const state = await h.budget()
+  assert.equal(state.heldBytes, 0)
+  assert.equal(state.spentBytes, copyCapacity(3))
+  assert.equal(state.spentCopies, 1)
+  await assert.rejects(
+    h.install({ ...attemptCapacity, grant: 'c'.repeat(32) }),
+    /unsettled copies/
+  )
+  assert.equal((await h.journal.page()).length, 1)
+  assert.equal((await h.rows())[0].state, 'unresolved')
+})
+
+for (const failures of [2, 3])
+  test(`native capacity reads retry within budget without another begin: ${failures}`, async () => {
+    const h = await producerHarness()
+    await h.attempt.finish('duplicate')
+    const send = h.browser.runtime.sendMessage
+    let reads = 0,
+      writes = 0
+    h.browser.runtime.sendMessage = async (request) => {
+      if (request.msg === 'ppbd_custody_begin') writes++
+      if (
+        request.msg === 'ppbd_custody_attempt_capacity' &&
+        ++reads <= failures
+      )
+        throw new Error(
+          'The message port closed before a response was received.'
+        )
+      return send(request)
+    }
+    const attempt = h.native.capture(0, h.result, () => true)
+    const begun = attempt.begin('task-2')
+    if (failures === 2) {
+      await begun
+      await attempt.finish('duplicate')
+    } else await assert.rejects(begun, /message port/)
+    assert.equal(reads, 3)
+    assert.equal(writes, 1)
+    assert.equal(h.calls.length, 0)
+    assert.equal(
+      (
+        await h.send({
+          msg: 'ppbd_custody_outcomes',
+          queue: attempt.identity.queue,
+        })
+      ).length,
+      2
+    )
+  })
+
+test('actual native client can commit a denied reservation without recording a save or skip', async () => {
+  const h = await producerHarness()
+  await h.attempt.finish('duplicate')
+  const current = await h.journal.capacity()
+  await h.journal.installCapacity({
+    ...current.grant,
+    grant: 'c'.repeat(32),
+    previous: current.digest,
+    bytes: 0,
+    copies: 0,
+  })
+  const attempt = h.native.capture(0, h.result, () => true)
+  await assert.rejects(attempt.begin('task-2'), /storage budget exhausted/)
+  const row = await attempt.finish('storage-deferred')
+  assert.equal(row.state, 'unresolved')
+  assert.equal(Object.keys(row.copies).length, 0)
+  assert.equal(h.calls.length, 0)
+  assert.equal((await h.journal.capacity()).spentBytes, 0)
+})
+
 /** 恢复只切换已封口队列所有者；离线保存仍走真实 worker 与持久事务。 */
 async function boundaryHarness(total = 3, registered = true) {
   const h = await outcomeHarness(total, registered)
@@ -2433,12 +2871,15 @@ test('startup fresh registration rejects any completed position or changed order
 test('startup closes a pending pre-GET attempt, preserves exact bits and requires separate adoption', async () => {
   const h = await boundaryHarness()
   const pending = await h.beginAt(0, 1)
+  assert.ok((await h.journal.capacity()).heldBytes > 0)
   const oldSender = h.sender
   authorizeRecovery(h, '000')
   h.restart()
   const row = await h.recover('outcome', { attempt: pending.attempt })
   assert.equal(row.state, 'unresolved')
   assert.equal(row.reason, 'recovered-interruption')
+  assert.equal((await h.journal.capacity()).heldBytes, 0)
+  assert.equal((await h.journal.capacity()).spentBytes, 0)
   assert.equal(JSON.stringify(row.owner), JSON.stringify(pending.owner))
   assert.deepEqual(Object.keys(row.copies), [])
   const writes = h.writes
@@ -2521,6 +2962,13 @@ for (const state of [
       const row = await h.recover('outcome', { attempt: pending.attempt })
       assert.equal(row.copies[copy.copy].recovery, 'c'.repeat(64))
       assert.equal(row.state, 'unresolved')
+      const budget = await h.journal.capacity()
+      assert.equal(budget.heldBytes, 0)
+      assert.equal(budget.spentCopies, 1)
+      assert.equal(
+        budget.spentBytes,
+        h.load('download/CustodyCapacityProtocol.ts').copyCapacity(3)
+      )
       await h.recover('seal')
     } else {
       await assert.rejects(

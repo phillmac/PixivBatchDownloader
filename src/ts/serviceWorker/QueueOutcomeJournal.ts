@@ -24,6 +24,13 @@ import {
   validateOutcomeQueue,
 } from '../download/QueueOutcomeProtocol'
 import { CustodyJournal, validateCustodyRow } from './CustodyJournal'
+import {
+  CapacityReservation,
+  capacityState,
+  capacityReservation,
+  reserveCapacity,
+  finishCapacity,
+} from '../download/CustodyCapacityProtocol'
 
 /** 每个原生尝试先持久化 pending；崩溃后仍保留明确的恢复义务。 */
 export interface QueueAttempt {
@@ -160,6 +167,11 @@ function attemptRow(value: unknown): QueueAttempt {
           ),
         'saved outcome lacks custody'
       )
+    if (row.reason === 'storage-deferred')
+      requireCustody(
+        Object.keys(row.copies).length === 0,
+        'storage deferral has copies'
+      )
   }
   const { digest, ...payload } = row
   requireCustody(digest === custodyDigest(payload), 'changed attempt record')
@@ -282,7 +294,8 @@ export class QueueOutcomeJournal extends CustodyJournal {
     value: unknown,
     attempt: string,
     diagnostic: string,
-    suppliedOwner: unknown
+    suppliedOwner: unknown,
+    preparation?: string
   ) {
     const identity = validateOutcomePosition(value),
       owner = validateOutcomeOwner(suppliedOwner)
@@ -296,7 +309,7 @@ export class QueueOutcomeJournal extends CustodyJournal {
     }
     const row = attemptRow({ ...payload, digest: custodyDigest(payload) })
     return this.transaction<QueueAttempt>(
-      ['queues', 'positions', 'attempts'],
+      ['queues', 'positions', 'attempts', 'capacity', 'capacityReservations'],
       'readwrite',
       (tx, done, read) => {
         read(tx.objectStore('queues').get(identity.queue), (value) => {
@@ -323,14 +336,28 @@ export class QueueOutcomeJournal extends CustodyJournal {
             read(positions.get(key), (value) => {
               const previous = value as PositionRow | undefined
               const publish = () => {
-                attempts.add(row)
-                positions.put({
-                  key,
-                  identity,
-                  attempts: (previous?.attempts || 0) + 1,
-                  latest: attempt,
+                const capacity = tx.objectStore('capacity')
+                read(capacity.get('current'), (value) => {
+                  const state = capacityState(value)
+                  requireCustody(
+                    preparation === undefined ||
+                      state.grant.preparation === preparation,
+                    'attempt capacity preparation changed'
+                  )
+                  const reserved = reserveCapacity(state, attempt)
+                  capacity.put(reserved.state)
+                  tx.objectStore('capacityReservations').add(
+                    reserved.reservation
+                  )
+                  attempts.add(row)
+                  positions.put({
+                    key,
+                    identity,
+                    attempts: (previous?.attempts || 0) + 1,
+                    latest: attempt,
+                  })
+                  done(row)
                 })
-                done(row)
               }
               if (!previous) {
                 publish()
@@ -369,7 +396,7 @@ export class QueueOutcomeJournal extends CustodyJournal {
     const owner = validateOutcomeOwner(suppliedOwner),
       state = outcomeStatus(reason)
     return this.transaction<QueueAttempt>(
-      ['queues', 'attempts', 'copies'],
+      ['queues', 'attempts', 'copies', 'capacity', 'capacityReservations'],
       'readwrite',
       (tx, done, read) => {
         const attempts = tx.objectStore('attempts')
@@ -455,12 +482,90 @@ export class QueueOutcomeJournal extends CustodyJournal {
                     ...payload,
                     digest: custodyDigest(payload),
                   })
-                  attempts.put(row)
-                  done(row)
+                  const reservations = tx.objectStore('capacityReservations')
+                  read(reservations.get(attempt), (value) => {
+                    const publish = () => {
+                      attempts.put(row)
+                      done(row)
+                    }
+                    if (value === undefined) {
+                      requireCustody(
+                        reason !== 'storage-deferred',
+                        'missing denied capacity'
+                      )
+                      publish()
+                      return // 保留旧版已存在尝试的恢复路径。
+                    }
+                    const reservation = capacityReservation(value),
+                      capacity = tx.objectStore('capacity')
+                    requireCustody(
+                      reservation.attempt === attempt,
+                      'attempt reservation changed'
+                    )
+                    if (reason === 'storage-deferred')
+                      requireCustody(
+                        !reservation.granted &&
+                          Object.keys(copies).length === 0,
+                        'storage deferral was not denied'
+                      )
+                    if (!reservation.granted)
+                      requireCustody(
+                        reason === 'storage-deferred' ||
+                          reason === 'recovered-interruption' ||
+                          reason === 'user-cancelled',
+                        'unfunded attempt cannot complete'
+                      )
+                    read(capacity.get('current'), (value) => {
+                      const finished = finishCapacity(
+                        capacityState(value),
+                        reservation
+                      )
+                      capacity.put(finished.state)
+                      reservations.put(finished.reservation)
+                      publish()
+                    })
+                  })
                 }
               )
             }
           )
+        })
+      }
+    )
+  }
+
+  /** GET 前独立读取已提交的额度；缺失、换文档或结束的尝试不能开始请求。 */
+  async attemptCapacity(attempt: unknown, suppliedOwner: unknown) {
+    requireCustody(isHex(attempt, 32), 'invalid capacity attempt')
+    const owner = validateOutcomeOwner(suppliedOwner)
+    return this.transaction<CapacityReservation>(
+      ['attempts', 'capacityReservations', 'capacity'],
+      'readonly',
+      (tx, done, read) => {
+        read(tx.objectStore('attempts').get(attempt), (value) => {
+          const row = attemptRow(value)
+          requireCustody(
+            row.state === 'pending' &&
+              canonical(row.owner) === canonical(owner),
+            'capacity attempt owner changed'
+          )
+          read(tx.objectStore('capacityReservations').get(attempt), (value) => {
+            const reservation = capacityReservation(value)
+            requireCustody(
+              reservation.attempt === attempt && !reservation.ended,
+              'capacity attempt ended'
+            )
+            read(tx.objectStore('capacity').get('current'), (value) => {
+              const state = capacityState(value)
+              requireCustody(
+                state.grant.grant === reservation.grant &&
+                  state.heldBytes >= reservation.heldBytes &&
+                  state.heldCopies >= reservation.heldCopies,
+                'capacity reservation grant changed'
+              )
+              done(reservation)
+            })
+          })
         })
       }
     )
@@ -674,6 +779,11 @@ export class QueueOutcomeJournal extends CustodyJournal {
                               canonical(row.identity) &&
                               attempt.state !== 'pending',
                             'pending or changed boundary attempt'
+                          )
+                          requireCustody(
+                            attempt.reason !== 'storage-deferred' ||
+                              bits[position] === '0',
+                            'storage deferred position marked complete'
                           )
                           outcomes.push([position, attempt.digest])
                           publish()

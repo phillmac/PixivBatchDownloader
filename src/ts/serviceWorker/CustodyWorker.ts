@@ -21,6 +21,10 @@ import {
   custodyRecoveryKey,
   validateCustodyRecovery,
 } from '../download/CustodyRecoveryProtocol'
+import {
+  capacityGrant,
+  custodyCapacityKey,
+} from '../download/CustodyCapacityProtocol'
 
 /** 只在明确的 custody 消息中使用；旧流程仍由既有 worker 处理。 */
 export class CustodyWorker {
@@ -28,6 +32,47 @@ export class CustodyWorker {
   private journal = new QueueOutcomeJournal()
   /** 仅用于避免当前 worker 在 downloads.download 尚未返回时过早检查。 */
   private creating = new Set<string>()
+
+  /** 主机的 worker 只读通道；不会补充预算或启动文件保存。 */
+  capacity() {
+    return this.journal.capacity()
+  }
+
+  /** 专用空白页也可由主机执行一次预算安装；依据来自已固定的私有准备记录。 */
+  async installCapacity() {
+    const stored = await browser.storage.local.get([
+      custodyPreparationKey,
+      custodyCapacityKey,
+      custodyRecoveryKey,
+    ])
+    const grant = capacityGrant(stored[custodyCapacityKey])
+    requireCustody(
+      validatePreparation(stored[custodyPreparationKey]) ===
+        grant.preparation &&
+        stored[custodyRecoveryKey] === undefined &&
+        this.creating.size === 0,
+      'capacity preparation or recovery changed'
+    )
+    const active = await browser.downloads.search({
+      state: 'in_progress',
+      limit: 1,
+    })
+    requireCustody(
+      active.length === 0 && this.creating.size === 0,
+      'capacity browser save active'
+    )
+    const result = await this.journal.installCapacity(grant)
+    const after = await browser.storage.local.get([
+      custodyPreparationKey,
+      custodyCapacityKey,
+      custodyRecoveryKey,
+    ])
+    requireCustody(
+      canonical(after) === canonical(stored),
+      'capacity installation binding changed'
+    )
+    return result
+  }
 
   /** 限定顶层专用文档，并使用浏览器提供的文档身份防止替换后的页面接收结果。 */
   private sender(sender: browser.Runtime.MessageSender) {
@@ -118,8 +163,10 @@ export class CustodyWorker {
         typeof request.noReply === 'boolean',
       'missing producer binding'
     )
+    const stored = await browser.storage.local.get(custodyPreparationKey)
+    const preparation = validatePreparation(stored[custodyPreparationKey])
+    requireCustody(preparation, 'missing copy capacity preparation')
     if (!isAssetCopy(intent.identity)) {
-      const stored = await browser.storage.local.get(custodyPreparationKey)
       requireCustody(
         validatePreparation(stored[custodyPreparationKey]) ===
           intent.identity.preparation &&
@@ -142,7 +189,7 @@ export class CustodyWorker {
         blobURL: request.blobURL,
       },
     }
-    const reserved = await this.journal.reserve(row)
+    const reserved = await this.journal.reserve(row, preparation)
     if (!reserved.created) return reserved.row
     this.creating.add(row.copy)
     try {
@@ -369,6 +416,7 @@ export class CustodyWorker {
         'ppbd_custody_read',
         'ppbd_custody_inspect',
         'ppbd_custody_pending',
+        'ppbd_custody_attempt_capacity',
       ].includes(String(request.msg))
     )
       return
@@ -534,13 +582,19 @@ export class CustodyWorker {
             typeof request.diagnostic === 'string',
           'missing attempt binding'
         )
+        const stored = await browser.storage.local.get(custodyPreparationKey)
+        const preparation = validatePreparation(stored[custodyPreparationKey])
+        requireCustody(preparation, 'missing attempt capacity preparation')
         return this.journal.begin(
           request.identity,
           request.attempt,
           request.diagnostic,
-          owner
+          owner,
+          preparation
         )
       }
+      if (request.msg === 'ppbd_custody_attempt_capacity')
+        return this.journal.attemptCapacity(request.attempt, owner)
       if (request.msg === 'ppbd_custody_outcome') {
         requireCustody(
           typeof request.attempt === 'string' &&

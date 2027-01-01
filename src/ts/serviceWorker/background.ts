@@ -19,6 +19,14 @@ import {
   assetAttemptSummary,
 } from './AssetAttemptJournal'
 
+/** 已有主机可在专用空白页启动边界核对/安装预算；不创建新的生产控制器。 */
+Object.defineProperty(globalThis, '__PBD_CUSTODY_CAPACITY__', {
+  value: Object.freeze({
+    read: () => custodyWorker.capacity(),
+    install: () => custodyWorker.installCapacity(),
+  }),
+})
+
 // 当点击扩展图标时，显示/隐藏下载面板
 browser.action.onClicked.addListener(function (tab) {
   // 如果在本程序没有权限的页面上点击扩展图标，url 始终是 undefined，此时不发送消息

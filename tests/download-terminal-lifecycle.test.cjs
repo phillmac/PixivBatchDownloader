@@ -298,6 +298,8 @@ function controller(h) {
   )((name) => dependencies[name] || {}, exports)
   const ctl = Object.create(exports.Controller.prototype)
   h.nativeSetDownloaded = exports.Controller.prototype.setDownloaded
+  h.nativeCheckCompleteWithError =
+    exports.Controller.prototype.checkCompleteWithError
   Object.assign(ctl, {
     taskBatch: 25,
     activeCount: 1,
@@ -1893,6 +1895,177 @@ test('native attempt persistence failure prevents even a history lookup before t
     'native-outcome-failed'
   )
 })
+
+test('denied storage reservation requests a drain before history, GET or browser save', async () => {
+  const h = harness(),
+    { task, arg, id } = attempt(h)
+  const { CapacityUnavailable } = h.load('download/CustodyCapacityProtocol.ts')
+  let lookups = 0,
+    gets = 0
+  h.dependencies['./DownloadRecord'].downloadRecord.checkDeduplication =
+    async () => {
+      lookups++
+      return false
+    }
+  h.fetch = async () => {
+    gets++
+    throw new Error('must not fetch')
+  }
+  arg.outcome = {
+    async begin() {
+      throw new CapacityUnavailable()
+    },
+  }
+  await task.beforeDownload(arg)
+  assert.equal(lookups, 0)
+  assert.equal(gets, 0)
+  assert.equal(h.sent.length, 0)
+  const pause = h.events.find((e) => e.name === 'requestPauseDownload')
+  assert.equal(pause.data.reason, 'storage-budget')
+  assert.equal(pause.data.id, arg.id)
+  assert.equal(pause.data.diagnosticId, id)
+})
+
+test('storage drain commits deferral, keeps funded work active and pauses with the exact partial bitmap', async () => {
+  const h = harness(),
+    ctl = controller(h),
+    deferral = deferred(),
+    outcomes = []
+  ctl.checkCompleteWithError = h.nativeCheckCompleteWithError
+  ctl.taskList.work.diagnosticId = 'denied'
+  ctl.taskList.work.outcome = {
+    finish(reason) {
+      outcomes.push(reason)
+      return deferral.promise
+    },
+  }
+  h.store.result.push({ ...h.store.result[0], id: 'second', index: 1 })
+  h.downloadStates.replace([0, 0])
+  ctl.activeCount = 2
+  ctl.taskList.second = {
+    ...ctl.taskList.work,
+    index: 1,
+    diagnosticId: 'funded',
+    versionDigest: h
+      .load('download/AssetVersion.ts')
+      .assetVersionKey(h.store.result[1]),
+    outcome: {
+      async finish(reason) {
+        outcomes.push(reason)
+      },
+    },
+  }
+  h.EVT.fire('requestPauseDownload', {
+    reason: 'storage-budget',
+    id: 'work',
+    diagnosticId: 'denied',
+  })
+  await flush()
+  assert.equal(ctl.pause, false)
+  assert.equal(ctl.activeCount, 2)
+  assert.equal(ctl.createDownload(0), false)
+  assert.deepEqual([...h.downloadStates.states], [0, 0])
+  deferral.resolve()
+  await flush()
+  assert.equal(ctl.activeCount, 1)
+  assert.equal(ctl.pause, false)
+  assert.deepEqual([...h.downloadStates.states], [-1, 0])
+  h.EVT.fire('skipDownload', {
+    id: 'second',
+    diagnosticId: 'funded',
+    reason: 'duplicate',
+  })
+  await flush()
+  assert.deepEqual(outcomes, ['storage-deferred', 'duplicate'])
+  assert.deepEqual([...h.downloadStates.states], [-1, 1])
+  assert.equal(ctl.activeCount, 0)
+  assert.equal(Object.keys(ctl.taskList).length, 0)
+  assert.equal(ctl.pause, true)
+  assert.equal(ctl.pauseReason, 'storage-budget')
+  assert.equal(h.events.filter((e) => e.name === 'downloadPause').length, 1)
+  assert.equal(h.events.filter((e) => e.name === 'downloadComplete').length, 0)
+  assert.equal(h.nativeDownloads.length, 0)
+})
+
+test('failed storage deferral holds the native slot, while a stale denial cannot pause its replacement', async () => {
+  for (const stale of [false, true]) {
+    const h = harness(),
+      ctl = controller(h)
+    ctl.checkCompleteWithError = h.nativeCheckCompleteWithError
+    let writes = 0
+    ctl.taskList.work.diagnosticId = 'current'
+    ctl.taskList.work.outcome = {
+      async finish() {
+        writes++
+        throw new Error('commit unavailable')
+      },
+    }
+    h.EVT.fire('requestPauseDownload', {
+      reason: 'storage-budget',
+      id: 'work',
+      diagnosticId: stale ? 'old' : 'current',
+    })
+    await flush()
+    assert.equal(writes, stale ? 0 : 1)
+    assert.equal(ctl.activeCount, 1)
+    assert.equal(h.downloadStates.states[0], 0)
+    assert.equal(ctl.pause, !stale)
+    if (!stale) assert.equal(ctl.pauseReason, 'native-outcome-failed')
+  }
+})
+
+for (const order of ['failure-first', 'drain-first'])
+  test(
+    'storage drain retains failed funded work as pending: ' + order,
+    async () => {
+      const h = harness(),
+        ctl = controller(h),
+        outcomes = []
+      ctl.checkCompleteWithError = h.nativeCheckCompleteWithError
+      ctl.taskList.work.diagnosticId = 'denied'
+      ctl.taskList.work.outcome = {
+        async finish(reason) {
+          outcomes.push(reason)
+        },
+      }
+      h.store.result.push({ ...h.store.result[0], id: 'second', index: 1 })
+      h.downloadStates.replace([0, 0])
+      ctl.activeCount = 2
+      ctl.taskList.second = {
+        ...ctl.taskList.work,
+        index: 1,
+        diagnosticId: 'funded',
+        versionDigest: h
+          .load('download/AssetVersion.ts')
+          .assetVersionKey(h.store.result[1]),
+        outcome: {
+          async finish(reason) {
+            outcomes.push(reason)
+          },
+        },
+      }
+      const fail = async () => {
+        h.EVT.fire('downloadError', 'second')
+        await flush()
+      }
+      if (order === 'failure-first') await fail()
+      h.EVT.fire('requestPauseDownload', {
+        reason: 'storage-budget',
+        id: 'work',
+        diagnosticId: 'denied',
+      })
+      await flush()
+      if (order === 'drain-first') await fail()
+      assert.equal(ctl.pauseReason, 'storage-budget')
+      assert.equal(ctl.activeCount, 0)
+      assert.deepEqual([...h.downloadStates.states], [-1, -1])
+      assert.deepEqual(outcomes.sort(), ['download-failed', 'storage-deferred'])
+      assert.equal(
+        h.events.filter((e) => e.name === 'downloadComplete').length,
+        0
+      )
+    }
+  )
 
 test('managed native task ignores legacy completion and error messages before history or progress', async () => {
   const h = harness(),

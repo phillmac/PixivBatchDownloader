@@ -151,6 +151,9 @@ class DownloadControl {
   /** 最近一次暂停原因；仅在暂停状态期间保留，供自动化诊断读取。 */
   private pauseReason: string | null = null
 
+  /** 空间不足时停止接收新槽位，让已预留的请求和保存自然结算。 */
+  private capacityDrain = false
+
   private crawlIdListTimer: undefined | number = undefined
 
   private checkDownloadTimeoutTimer: undefined | number = undefined
@@ -238,6 +241,24 @@ class DownloadControl {
       (ev: CustomEventInit) => {
         // 请求暂停下载；保留调用方原因，避免自动化把内部重试暂停误判成异常。
         const reason = ev.detail?.data?.reason
+        if (reason === 'storage-budget') {
+          const data = ev.detail?.data
+          const task = this.taskList[data?.id]
+          if (!task || task.diagnosticId !== data?.diagnosticId) return
+          if (!task.outcome) {
+            this.pauseDownload('native-outcome-failed')
+            return
+          }
+          this.capacityDrain = true
+          void this.settleOutcome(task, 'storage-deferred', () => {
+            delete this.taskList[data.id]
+            this.activeCount--
+            downloadStates.setState(task.index, -1)
+            EVT.fire('downloadPositionSettled')
+            void this.checkCompleteWithError()
+          })
+          return
+        }
         this.pauseDownload(typeof reason === 'string' ? reason : 'requested')
       }
     )
@@ -1006,6 +1027,11 @@ class DownloadControl {
       // 统计已下载数量
       this.setDownloaded()
 
+      if (this.capacityDrain) {
+        void this.checkCompleteWithError()
+        return true
+      }
+
       // 是否继续下载
       const no = task.progressBarIndex
       if (this.checkContinueDownload()) {
@@ -1040,6 +1066,10 @@ class DownloadControl {
 
   /** 查找并建立下载；返回是否已将任务交给新的 Download 实例。 */
   private createDownload(progressBarIndex: number) {
+    if (this.capacityDrain) {
+      void this.checkCompleteWithError()
+      return false
+    }
     if (this.batchEnd !== undefined) {
       const counts = downloadStates.summary()
       if (counts.completed + counts.inProgress >= this.batchEnd) {
@@ -1108,6 +1138,33 @@ class DownloadControl {
 
   // 在有下载出错的情况下，是否已经完成了下载
   private async checkCompleteWithError() {
+    if (this.capacityDrain) {
+      if (this.activeCount === 0) {
+        // 原生失败槽位通常到下一轮才复位；资源暂停必须先形成无活动写入的边界。
+        // 仅复位已通过 retireFailedTask 持久化结果的槽位，不掩盖未知活动状态。
+        const errors = new Set(this.errorIdList)
+        if (
+          Object.keys(this.taskList).length ||
+          downloadStates.states.some(
+            (state, index) =>
+              state === 0 && !errors.has(store.result[index]?.id)
+          )
+        ) {
+          this.pauseDownload('native-outcome-failed')
+          return
+        }
+        let changed = false
+        downloadStates.states.forEach((state, index) => {
+          if (state === 0) {
+            downloadStates.setState(index, -1)
+            changed = true
+          }
+        })
+        if (changed) EVT.fire('downloadPositionSettled')
+        this.pauseDownload('storage-budget')
+      }
+      return
+    }
     if (
       !this.pause &&
       !this.stop &&
@@ -1134,6 +1191,7 @@ class DownloadControl {
   }
 
   private reset() {
+    this.capacityDrain = false
     this.batchEnd = undefined
     this.activeCount = 0
     this.taskList = {}

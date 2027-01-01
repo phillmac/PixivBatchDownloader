@@ -10,6 +10,14 @@ import {
   isHex,
   requireCustody,
 } from '../download/CustodyProtocol'
+import {
+  CapacityState,
+  capacityGrant,
+  capacityState,
+  capacityReservation,
+  capacityDigest,
+  spendCapacity,
+} from '../download/CustodyCapacityProtocol'
 
 /** 原文档的保存结果关联；只留必要字段，不持久化 Blob 本体。 */
 export interface CustodyOwner {
@@ -203,7 +211,7 @@ export class CustodyJournal {
     if (!this.database) {
       const opening = new Promise<IDBDatabase>((resolve, reject) => {
         let failed = false
-        const request = indexedDB.open('PPBDLocalCustody', 3)
+        const request = indexedDB.open('PPBDLocalCustody', 4)
         request.onupgradeneeded = () => {
           const db = request.result
           const copies = db.objectStoreNames.contains('copies')
@@ -227,6 +235,10 @@ export class CustodyJournal {
           }
           if (!db.objectStoreNames.contains('positions'))
             db.createObjectStore('positions', { keyPath: 'key' })
+          if (!db.objectStoreNames.contains('capacity'))
+            db.createObjectStore('capacity', { keyPath: 'id' })
+          if (!db.objectStoreNames.contains('capacityReservations'))
+            db.createObjectStore('capacityReservations', { keyPath: 'attempt' })
           if (!db.objectStoreNames.contains('attempts')) {
             const attempts = db.createObjectStore('attempts', {
               keyPath: 'attempt',
@@ -240,6 +252,9 @@ export class CustodyJournal {
               { unique: true }
             )
           }
+          const attempts = request.transaction!.objectStore('attempts')
+          if (!attempts.indexNames.contains('state'))
+            attempts.createIndex('state', 'state')
         }
         request.onerror = () => {
           failed = true
@@ -270,6 +285,106 @@ export class CustodyJournal {
       })
     }
     return this.database
+  }
+
+  /** 只读当前持久额度；不存在时不能推断为无限空间。 */
+  async capacity(): Promise<CapacityState | null> {
+    const db = await this.open()
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('capacity', 'readonly')
+      let result: CapacityState | null = null
+      const read = tx.objectStore('capacity').get('current')
+      read.onsuccess = () => {
+        try {
+          result = read.result === undefined ? null : capacityState(read.result)
+        } catch (error) {
+          tx.abort()
+          reject(error)
+        }
+      }
+      tx.oncomplete = () => resolve(result)
+      tx.onabort = () => reject(tx.error || new Error('Capacity read aborted'))
+      tx.onerror = () => reject(tx.error || new Error('Capacity read failed'))
+    })
+  }
+
+  /** 主机已经测量空间并冻结生产者；所有旧尝试和本地副本仍须在事务内已结算。 */
+  async installCapacity(value: unknown): Promise<CapacityState> {
+    const grant = capacityGrant(value),
+      db = await this.open()
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(
+        ['capacity', 'copies', 'attempts'],
+        'readwrite',
+        { durability: 'strict' }
+      )
+      let result: CapacityState
+      const fail = (error: unknown) => {
+        tx.abort()
+        reject(error)
+      }
+      const read = (request: IDBRequest, next: (value: unknown) => void) => {
+        request.onsuccess = () => {
+          try {
+            next(request.result)
+          } catch (error) {
+            fail(error)
+          }
+        }
+      }
+      const store = tx.objectStore('capacity'),
+        copies = tx.objectStore('copies')
+      read(store.get('current'), (value) => {
+        const current = value === undefined ? null : capacityState(value)
+        if (current?.grant.grant === grant.grant) {
+          requireCustody(
+            canonical(current.grant) === canonical(grant),
+            'capacity grant collision'
+          )
+          result = current // 同一已提交意图不重置已消费额度。
+          return
+        }
+        requireCustody(
+          grant.previous === (current?.digest ?? null) &&
+            (!current || !(current.heldBytes || current.heldCopies)),
+          'capacity predecessor changed'
+        )
+        read(
+          tx.objectStore('attempts').index('state').count('pending'),
+          (pending) => {
+            requireCustody(pending === 0, 'capacity has pending attempts')
+            read(copies.count(), (total) =>
+              read(copies.index('state').count('released'), (released) =>
+                read(copies.index('state').count('retry'), (retries) => {
+                  requireCustody(
+                    typeof released === 'number' &&
+                      typeof retries === 'number' &&
+                      total === released + retries,
+                    'capacity has unsettled copies'
+                  )
+                  result = capacityState(
+                    capacityDigest({
+                      id: 'current' as const,
+                      schema: 1 as const,
+                      grant,
+                      heldBytes: 0,
+                      heldCopies: 0,
+                      spentBytes: 0,
+                      spentCopies: 0,
+                      digest: '',
+                    })
+                  )
+                  store.put(result)
+                })
+              )
+            )
+          }
+        )
+      })
+      tx.oncomplete = () => resolve(result)
+      tx.onabort = () => reject(tx.error || new Error('Capacity grant aborted'))
+      tx.onerror = () => reject(tx.error || new Error('Capacity grant failed'))
+    })
   }
 
   /** 有界私有检查，不把这些身份字段加入普通诊断导出。 */
@@ -391,7 +506,8 @@ export class CustodyJournal {
 
   /** 独立意图只写一次；重复消息读取旧状态，不再调用 downloads.download。 */
   async reserve(
-    row: CustodyRow
+    row: CustodyRow,
+    preparation?: string
   ): Promise<{ created: boolean; row: CustodyRow }> {
     validateCustodyRow(row)
     requireCustody(
@@ -400,9 +516,13 @@ export class CustodyJournal {
     )
     const db = await this.open()
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(['copies', 'attempts', 'queues'], 'readwrite', {
-        durability: 'strict',
-      })
+      const tx = db.transaction(
+        ['copies', 'attempts', 'queues', 'capacity', 'capacityReservations'],
+        'readwrite',
+        {
+          durability: 'strict',
+        }
+      )
       const store = tx.objectStore('copies')
       let result = { created: false, row }
       const found = store.get(row.copy)
@@ -477,8 +597,57 @@ export class CustodyJournal {
                               custodyLimits.pending,
                             'pending copy limit'
                           )
-                          store.add(row)
-                          result = { created: true, row }
+                          const capacity = tx.objectStore('capacity'),
+                            reservations = tx.objectStore(
+                              'capacityReservations'
+                            ),
+                            current = capacity.get('current')
+                          current.onsuccess = () => {
+                            try {
+                              const state = capacityState(current.result)
+                              requireCustody(
+                                preparation === undefined ||
+                                  state.grant.preparation === preparation,
+                                'capacity preparation changed'
+                              )
+                              const publish = (reservation: unknown) => {
+                                const spent = spendCapacity(
+                                  state,
+                                  reservation === undefined
+                                    ? null
+                                    : capacityReservation(reservation),
+                                  row.intent.identity.bytes
+                                )
+                                capacity.put(spent.state)
+                                if (spent.reservation)
+                                  reservations.put(spent.reservation)
+                                store.add(row)
+                                result = { created: true, row }
+                              }
+                              if (registered.result === undefined)
+                                publish(undefined)
+                              else {
+                                const reservation = reservations.get(
+                                  registered.result.attempt
+                                )
+                                reservation.onsuccess = () => {
+                                  try {
+                                    requireCustody(
+                                      reservation.result !== undefined,
+                                      'missing attempt capacity'
+                                    )
+                                    publish(reservation.result)
+                                  } catch (error) {
+                                    tx.abort()
+                                    reject(error)
+                                  }
+                                }
+                              }
+                            } catch (error) {
+                              tx.abort()
+                              reject(error)
+                            }
+                          }
                         } catch (error) {
                           tx.abort()
                           reject(error)
