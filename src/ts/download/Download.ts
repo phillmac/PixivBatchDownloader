@@ -1130,7 +1130,8 @@ class Download {
       // 此时如果带有路径符号 /，会被浏览器自动替换成下划线 _
       // 所以我直接去掉了路径部分，只保留了文件名
       const lastName = fileName.split('/').pop()
-      Utils.downloadFile(blobURL, lastName!)
+      // 受监督文档只能使用上面的原生 custody 分支，不能把原图伪装成文档导出。
+      await Utils.downloadFile(blobURL, lastName!)
       // 向 SW 传递消息，使其返回下载成功的消息（但实际上没有使用浏览器的 downloads API 来下载这个文件）
       // 注意：这个分支不需要把文件数据发送给后台，只传递 id 等信息即可
       // 如果继续携带 blob 字段，在 Firefox Android 上可能因为消息体积过大或无法序列化 Blob 而发送失败，导致下载任务卡住

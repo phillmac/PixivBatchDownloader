@@ -12,6 +12,7 @@ import { SendDownload } from './SendDownload'
 import { nameRuleManager } from '../setting/NameRuleManager'
 import { workSidecarKey } from './WorkSidecarSource'
 import type { AuxiliaryHandoff } from './CustodyProducer'
+import { exportCustody } from './ExportCustody'
 
 // 为每个作品创建一个 txt 文件，保存这个作品的简介
 class SaveWorkDescription {
@@ -36,9 +37,11 @@ class SaveWorkDescription {
       window.addEventListener(event, () => this.savedIds.clear())
     }
 
-    window.addEventListener(EVT.list.crawlComplete, async () => {
-      await Utils.sleep(50)
-      this.summary()
+    window.addEventListener(EVT.list.crawlComplete, () => {
+      void exportCustody.track(async () => {
+        await Utils.sleep(50)
+        await this.summary()
+      })
     })
   }
 

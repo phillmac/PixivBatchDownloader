@@ -47,6 +47,7 @@
 // 该模块监听了 browser.storage.onChanged 事件。当用户在任意标签页里修改设置之后，其他标签页都可以感知到变化，并根据 settingsAcrossDifferentTabs 设置决定是否同步这些变化
 
 import browser from 'webextension-polyfill'
+import { exportCustody } from '../download/ExportCustody'
 import { mergeSettingPatch, SETTING_PATCH_MESSAGE } from './SettingPersistence'
 import { EVT } from '../EVT'
 import { Utils } from '../utils/Utils'
@@ -1302,7 +1303,8 @@ class Settings {
           const url = URL.createObjectURL(blob)
           Utils.downloadFile(
             url,
-            Config.appName + ` browser.storage.local.json`
+            Config.appName + ` browser.storage.local.json`,
+            blob
           )
         }
       })
@@ -1557,11 +1559,13 @@ class Settings {
   }
 
   /** 导出当前设置 */
-  public async exportSettings() {
-    const blob = Utils.json2Blob(this.settings)
-    const filename = `PPD Settings/${Config.appName} Settings-${Tools.formatDateTimeInFilename()}.json`
-    await SendDownload.noReply(blob, filename, 'downloadsAPI')
-    toast.success(lang.transl('_已导出设置'))
+  public exportSettings() {
+    return exportCustody.track(async () => {
+      const blob = Utils.json2Blob(this.settings)
+      const filename = `PPD Settings/${Config.appName} Settings-${Tools.formatDateTimeInFilename()}.json`
+      await SendDownload.noReply(blob, filename, 'downloadsAPI')
+      toast.success(lang.transl('_已导出设置'))
+    })
   }
 
   private async importSettings() {

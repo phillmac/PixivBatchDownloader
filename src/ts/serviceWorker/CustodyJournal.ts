@@ -1,6 +1,8 @@
 import {
   CopyIntent,
   copyIntent,
+  copyOwnerId,
+  isAssetCopy,
   canonical,
   custodyDigest,
   custodyLimits,
@@ -84,7 +86,10 @@ export function validateCustodyRow(value: unknown): CustodyRow {
       typeof owner.document === 'string' &&
       /^[0-9:-]{1,200}$/.test(owner.document) &&
       isBrowserDocument(owner.browserDocument) &&
-      owner.id === `${intent.identity.work}_p${intent.identity.page}` &&
+      owner.id === copyOwnerId(intent.identity) &&
+      (isAssetCopy(intent.identity) ||
+        (owner.document.split(':')[0] === intent.identity.document &&
+          owner.noReply)) &&
       typeof owner.diagnostic === 'string' &&
       owner.diagnostic.length > 0 &&
       owner.diagnostic.length <= 200 &&
@@ -411,7 +416,8 @@ export class CustodyJournal {
                 const { digest, ...payload } = attempt
                 const id = row.intent.identity
                 requireCustody(
-                  digest === custodyDigest(payload) &&
+                  isAssetCopy(id) &&
+                    digest === custodyDigest(payload) &&
                     attempt.state === 'pending' &&
                     attempt.owner.tab === row.owner.tab &&
                     canonical(attempt.identity) ===

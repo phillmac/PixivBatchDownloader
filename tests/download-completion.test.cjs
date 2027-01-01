@@ -55,6 +55,12 @@ function harness() {
   }
   const deps = {
     'webextension-polyfill': browser,
+    './ExportCustody': {
+      exportCustody: {
+        save: async (_blob, _name, manual) => manual(),
+        track: (operation) => operation(),
+      },
+    },
     '../EVT': { EVT: { list: new Proxy({}, { get: (_, key) => key }) } },
     '../store/Store': { store: h.store },
     './AutomationCommandBindings': {

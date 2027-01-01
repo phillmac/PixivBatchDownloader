@@ -21,6 +21,7 @@ class SaveAvatarIcon {
     })
   }
 
+  /** 完整载荷交接后才报告保存完成。 */
   private async saveAvatarIcon() {
     const userId = Tools.getCurrentPageUserId()
     const userProfile = await API.getUserProfile(userId)
@@ -46,7 +47,7 @@ class SaveAvatarIcon {
     // 直接保存到下载文件夹
     const url = URL.createObjectURL(blob)
     const name = `${userProfile.body.name}_${userId}_icon.ico`
-    Utils.downloadFile(url, name)
+    await Utils.downloadFile(url, name, blob)
 
     const msg = lang.transl('_保存用户头像为图标')
     log.success('✅' + msg)

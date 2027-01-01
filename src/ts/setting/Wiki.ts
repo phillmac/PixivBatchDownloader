@@ -131,7 +131,7 @@ class Wiki {
         const result = this.outputDataSource(type)
         const blob = Utils.json2Blob(result)
         const url = URL.createObjectURL(blob)
-        Utils.downloadFile(url, `${type}s_data.json`)
+        void Utils.downloadFile(url, `${type}s_data.json`, blob)
         console.log(type, result)
       }
     })

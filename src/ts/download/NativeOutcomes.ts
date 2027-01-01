@@ -20,6 +20,7 @@ import type { QueueAttempt } from '../serviceWorker/QueueOutcomeJournal'
 import { saveCustodyCopy } from './CustodyProducer'
 import { outcomeLimits } from './QueueOutcomeProtocol'
 import type { CopyIdentity } from './CustodyProtocol'
+import { exportCustody } from './ExportCustody'
 
 /** 一个显式启用的原生队列；只保存标量，不为每个结果保留元数据副本。 */
 interface NativeOutcomeQueue {
@@ -170,13 +171,28 @@ class NativeOutcomes {
 
   /** 不导出作品、路径、文件名或单份副本身份。 */
   snapshot() {
+    const exports = exportCustody.snapshot()
     return {
       enabled: !!this.active,
       queue: this.active?.identity.queue,
       task: this.active?.identity.task,
-      pendingWrites: this.writes + this.handoffs,
-      failed: this.failed,
+      pendingWrites: this.writes + this.handoffs + exports.pendingWrites,
+      failed: this.failed || exports.failed,
+      exports,
     }
+  }
+
+  /** 未知模式或未绑定的托管队列不能开始；检查发生在原生位图修改之前。 */
+  ready() {
+    const exports = exportCustody.snapshot()
+    return (
+      !this.failed &&
+      !exports.failed &&
+      (exports.mode === 'manual' ||
+        (exports.mode === 'managed' &&
+          !!this.active &&
+          this.active.document === getAutomationQueueIdentity()))
+    )
   }
 
   /** 不确定的封存使当前绑定失效，保留每份意图供监督器显式恢复。 */
@@ -226,6 +242,7 @@ class NativeOutcomes {
     },
     current: () => boolean
   ) {
+    await exportCustody.prepare()
     requireCustody(
       current() &&
         checkpoint.completed === 0 &&
@@ -258,6 +275,7 @@ class NativeOutcomes {
         current(),
       'outcome activation acknowledgement changed'
     )
+    exportCustody.bindQueue(identity.queue, document)
     this.active = { identity, document }
     return this.snapshot()
   }
@@ -265,9 +283,17 @@ class NativeOutcomes {
   /** 不读取全部历史；只验证当前槽位和预先绑定的队列。 */
   capture(position: number, result: Result, current: () => boolean) {
     const queue = this.active
-    if (!queue) return undefined
+    if (!queue) {
+      const exports = exportCustody.snapshot()
+      requireCustody(
+        exports.mode === 'manual' && !exports.failed,
+        'managed native queue was not bound'
+      )
+      return undefined
+    }
     requireCustody(
       !this.failed &&
+        !exportCustody.snapshot().failed &&
         queue.document === getAutomationQueueIdentity() &&
         store.result[position] === result &&
         store.result.length === queue.identity.total,
@@ -292,6 +318,7 @@ class NativeOutcomes {
       () =>
         this.active === queue &&
         !this.failed &&
+        !exportCustody.snapshot().failed &&
         current() &&
         getAutomationQueueIdentity() === queue.document &&
         store.result[position] === result &&

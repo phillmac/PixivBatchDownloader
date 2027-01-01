@@ -4,6 +4,7 @@ import { toast } from './Toast'
 import { Tools } from './Tools'
 import { Utils } from './utils/Utils'
 import { settings } from './setting/Settings'
+import { exportCustody } from './download/ExportCustody'
 
 export interface RecordItem {
   html: string
@@ -26,17 +27,17 @@ class ExportLog {
     // 目前这个事件是为了处理合并系列小说的任务。合并系列小说有时只会触发抓取完毕的事件，有时甚至不会触发这个事件。有些用户以为合并完成就算是下载完毕，所以选择了“下载完毕”的时机，结果没有导出日志。所以我针对性处理一下。
     window.addEventListener(EVT.list.exportLogsTiming, () => {
       if (settings.exportLog) {
-        this.export()
+        void exportCustody.track(() => this.export())
       }
     })
 
     window.addEventListener(EVT.list.forceExportLogs, () => {
-      this.export(true)
+      void exportCustody.track(() => this.export(true))
     })
 
     window.addEventListener(EVT.list.crawlComplete, () => {
       if (settings.exportLog && settings.exportLogTiming === 'crawlComplete') {
-        this.export()
+        void exportCustody.track(() => this.export())
       }
     })
 
@@ -45,7 +46,7 @@ class ExportLog {
         settings.exportLog &&
         settings.exportLogTiming === 'downloadComplete'
       ) {
-        this.export()
+        void exportCustody.track(() => this.export())
       }
     })
   }
@@ -88,7 +89,7 @@ class ExportLog {
   }
 
   /**导出日志。手动导出时忽略自动导出的筛选设置 */
-  private export(force = false) {
+  private async export(force = false) {
     const logs: string[] = []
     if (this.evicted)
       logs.push(
@@ -149,7 +150,7 @@ class ExportLog {
       type: 'text/html',
     })
     const url = URL.createObjectURL(blob)
-    Utils.downloadFile(url, fileName)
+    await Utils.downloadFile(url, fileName, blob)
 
     toast.success(lang.transl('_导出日志成功'), {
       position: 'center',

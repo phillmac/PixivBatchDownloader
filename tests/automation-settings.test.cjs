@@ -361,6 +361,9 @@ async function settingsOwnerHarness(fresh = false) {
       '../PPDTask': { ppdTask: { register() {} } },
       '../Tools': { Tools: {} },
       '../download/SendDownload': { SendDownload: {} },
+      '../download/ExportCustody': {
+        exportCustody: { track: (operation) => operation() },
+      },
     },
     { window }
   ).exports

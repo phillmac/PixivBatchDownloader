@@ -141,9 +141,10 @@ class WorkPublishTime {
 
     const resultList = await Utils.json2BlobSafe(result)
     for (const result of resultList) {
-      Utils.downloadFile(
+      await Utils.downloadFile(
         result.url,
-        `workPublishTime-${type}-${start}-${end}.json`
+        `workPublishTime-${type}-${start}-${end}.json`,
+        result.blob
       )
     }
 

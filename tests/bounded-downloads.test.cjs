@@ -31,6 +31,9 @@ test('export log bounds rows and size and reports omissions after refresh', asyn
       },
       './utils/Utils': { Utils: { downloadFile() {}, replaceUnsafeStr() {} } },
       './setting/Settings': { settings: {} },
+      './download/ExportCustody': {
+        exportCustody: { track: (operation) => operation() },
+      },
     }
   )('ExportLog.ts')
   const push = (html, key = '') => log.push({ html, key, level: 0 })

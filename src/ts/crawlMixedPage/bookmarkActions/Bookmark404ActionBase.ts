@@ -28,7 +28,8 @@ abstract class Bookmark404ActionBase extends BookmarkPageBatchActionBase<WorkBoo
     }
   }
 
-  protected exportBookmark404Ids() {
+  /** 404 列表作为导出副本交接，不冒充原图完成记录。 */
+  protected async exportBookmark404Ids() {
     if (this.idList404.length === 0) {
       log.success(lang.transl('_没有找到已被删除的作品'))
       return
@@ -36,9 +37,10 @@ abstract class Bookmark404ActionBase extends BookmarkPageBatchActionBase<WorkBoo
 
     const blob = Utils.json2Blob(this.idList404)
     const url = URL.createObjectURL(blob)
-    Utils.downloadFile(
+    await Utils.downloadFile(
       url,
-      `404 bookmark ID list-${Tools.formatDateTimeInFilename()}.json`
+      `404 bookmark ID list-${Tools.formatDateTimeInFilename()}.json`,
+      blob
     )
     log.success(lang.transl('_已导出被删除的作品的ID列表'))
   }

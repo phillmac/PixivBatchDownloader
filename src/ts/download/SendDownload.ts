@@ -3,6 +3,7 @@ import { Config } from '../Config'
 import { Utils } from '../utils/Utils'
 import { SendToBackEndData } from './DownloadType'
 import type { AuxiliaryHandoff } from './CustodyProducer'
+import { exportCustody } from './ExportCustody'
 
 // 由于现在有两种下载方式：1. 调用浏览器的 downloads API；2. 使用 A 标签下载。所以在这里统一处理
 class SendDownload {
@@ -38,34 +39,37 @@ class SendDownload {
       check()
       return
     }
-    const blobURL = URL.createObjectURL(blob)
-
-    // 如果需要使用 a.download 来下载文件
-    if (downloadMethod === 'anchorDownload') {
-      // 移除文件夹，只保留文件名部分，因为这种方式不支持建立文件夹
-      const lastName = name.split('/').pop()
-      Utils.downloadFile(blobURL, lastName!)
-    } else {
-      // 调用 downloads API
-      let dataURL: string | undefined = undefined
-      if (Config.sendDataURL) {
-        dataURL = await Utils.blobToDataURL(blob)
-      }
-
-      const sendData: SendToBackEndData = {
-        msg: 'save_novel_series_file',
-        fileName: name,
-        id: 'fake',
-        taskBatch: -1,
-        blobURL,
-        blob: Config.sendBlob ? blob : undefined,
-        dataURL,
-        conflictAction,
-      }
+    return exportCustody.save(blob, name, async () => {
       check()
-      // 这里只等待旧 worker 的消息提交，不声称浏览器完成或主机封存。
-      await browser.runtime.sendMessage(sendData)
-    }
+      const blobURL = URL.createObjectURL(blob)
+
+      // 如果需要使用 a.download 来下载文件
+      if (downloadMethod === 'anchorDownload') {
+        // 移除文件夹，只保留文件名部分，因为这种方式不支持建立文件夹
+        const lastName = name.split('/').pop()
+        await Utils.downloadFile(blobURL, lastName!, blob)
+      } else {
+        // 调用 downloads API
+        let dataURL: string | undefined = undefined
+        if (Config.sendDataURL) {
+          dataURL = await Utils.blobToDataURL(blob)
+        }
+
+        const sendData: SendToBackEndData = {
+          msg: 'save_novel_series_file',
+          fileName: name,
+          id: 'fake',
+          taskBatch: -1,
+          blobURL,
+          blob: Config.sendBlob ? blob : undefined,
+          dataURL,
+          conflictAction,
+        }
+        check()
+        // 这里只等待旧 worker 的消息提交，不声称浏览器完成或主机封存。
+        await browser.runtime.sendMessage(sendData)
+      }
+    })
   }
 }
 
