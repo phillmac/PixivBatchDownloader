@@ -1,4 +1,16 @@
-import { custodyDigest, isHex, requireCustody } from './CustodyProtocol'
+import {
+  custodyDigest,
+  isHex,
+  isBrowserDocument,
+  requireCustody,
+} from './CustodyProtocol'
+
+/** 浏览器提供的文档身份与原生队列代次共同标识当前所有者。 */
+export interface OutcomeOwner {
+  tab: number
+  browserDocument: string
+  document: string
+}
 
 /** 原生任务和有序版本摘要共同标识一个队列，不复用已排空队列的身份。 */
 export interface OutcomeQueue {
@@ -39,6 +51,102 @@ export type OutcomeReason =
 
 /** 每个位置最多开始八次受控尝试；未解决记录永不因预算耗尽而被删除。 */
 export const outcomeLimits = Object.freeze({ attempts: 8, copies: 32 })
+
+/** 每队列限制恢复边界数；只保留位图和摘要，不复制作品元数据。 */
+export const boundaryLimits = Object.freeze({ positions: 10000, records: 32 })
+
+/** 封口保留原始所有者，认领回执另外记录；历史尝试和副本不改写。 */
+export interface QueueBoundary {
+  schema: 1
+  boundary: string
+  identity: OutcomeQueue
+  owner: OutcomeOwner
+  preparation: string
+  bits: string
+  purpose: 'restart' | 'retire'
+  outcomes: string
+  digest: string
+  adopted?: OutcomeOwner
+}
+
+/** 与 worker 单份副本使用相同的精确文档检查。 */
+export function validateOutcomeOwner(value: unknown): OutcomeOwner {
+  const row = outcomeFields(value, 'browserDocument,document,tab')
+  requireCustody(
+    Number.isSafeInteger(row.tab) &&
+      Number(row.tab) >= 0 &&
+      isBrowserDocument(row.browserDocument) &&
+      typeof row.document === 'string' &&
+      /^[0-9:-]{1,200}$/.test(row.document),
+    'invalid outcome owner'
+  )
+  return {
+    tab: Number(row.tab),
+    browserDocument: row.browserDocument,
+    document: row.document,
+  }
+}
+
+/** 仅接受完整的二进制已提交位图，重启仍须有待处理项。 */
+export function validateBoundaryBits(
+  identity: OutcomeQueue,
+  bits: unknown,
+  purpose: unknown
+): asserts bits is string {
+  requireCustody(
+    identity.total <= boundaryLimits.positions &&
+      typeof bits === 'string' &&
+      bits.length === identity.total &&
+      /^[01]+$/.test(bits) &&
+      ((purpose === 'restart' && bits.includes('0')) ||
+        (purpose === 'retire' && !bits.includes('0'))),
+    'invalid native boundary bitmap or purpose'
+  )
+}
+
+/** 摘要绑定原封口；认领不改变它，不能换位图或重新解释旧结果。 */
+export function validateQueueBoundary(value: unknown): QueueBoundary {
+  const fields =
+    value && typeof value === 'object' && 'adopted' in value
+      ? 'adopted,bits,boundary,digest,identity,outcomes,owner,preparation,purpose,schema'
+      : 'bits,boundary,digest,identity,outcomes,owner,preparation,purpose,schema'
+  const row = outcomeFields(value, fields)
+  const identity = validateOutcomeQueue(row.identity),
+    owner = validateOutcomeOwner(row.owner)
+  validateBoundaryBits(identity, row.bits, row.purpose)
+  requireCustody(
+    row.schema === 1 &&
+      isHex(row.boundary, 32) &&
+      isHex(row.preparation) &&
+      isHex(row.outcomes) &&
+      isHex(row.digest),
+    'invalid boundary record'
+  )
+  const result = {
+    schema: 1 as const,
+    boundary: row.boundary,
+    identity,
+    owner,
+    preparation: row.preparation,
+    bits: row.bits,
+    purpose: row.purpose as QueueBoundary['purpose'],
+    outcomes: row.outcomes,
+  }
+  requireCustody(
+    custodyDigest(result) === row.digest,
+    'boundary digest changed'
+  )
+  if (row.adopted !== undefined) {
+    const adopted = validateOutcomeOwner(row.adopted)
+    requireCustody(
+      result.purpose === 'restart' &&
+        adopted.browserDocument !== owner.browserDocument,
+      'invalid successor document'
+    )
+    return { ...result, digest: row.digest, adopted }
+  }
+  return { ...result, digest: row.digest }
+}
 
 /** 只接受精确字段，防止调用方把多余的敏感内容混入私有持久协议。 */
 export function outcomeFields(value: unknown, fields: string) {

@@ -1303,6 +1303,10 @@ test('Resume status lookup skips IndexedDB when Resume is disabled off Pixiv', a
     if (name === './DownloadStates') return { downloadStates: {} }
     if (name === './NativeOutcomes')
       return { nativeOutcomes: { snapshot: () => ({ enabled: false }) } }
+    if (name === './ExportCustody') return { exportCustody: {} }
+    if (name === './QueueOutcomeProtocol')
+      return { boundaryLimits: { positions: 10000 } }
+    if (name === './CustodyProtocol') return {}
     if (name === '../utils/IndexedDB') return { IndexedDB }
     if (name === '../utils/Utils') return { Utils: { isPixiv: () => false } }
     if (name === '../Toast') return { toast: {} }
@@ -1331,6 +1335,13 @@ function createResumeHarness(options = {}) {
     Object.entries(options.statesById || {}).map(([k, v]) => [Number(k), v])
   )
   const controlById = new Map([['shared', { id: 'shared', generation: 0 }]])
+  const mode = {
+    mode:
+      options.custodyMode ||
+      (options.custodyTask !== undefined ? 'managed' : 'manual'),
+    failed: false,
+  }
+  let cursorCalls = 0
   class IndexedDB {
     async open() {}
     async get(storeName, key, index) {
@@ -1433,7 +1444,10 @@ function createResumeHarness(options = {}) {
       if (storeName === 'taskData') dataById.clear()
       if (storeName === 'resumeControl') controlById.clear()
     }
-    openCursor() {}
+    openCursor(name, callback) {
+      cursorCalls++
+      for (const value of metaByUrl.values()) callback({ value, continue() {} })
+    }
   }
   const EVT = {
     list: {
@@ -1483,7 +1497,7 @@ function createResumeHarness(options = {}) {
   }
   const localStorage = {
     getItem() {
-      return String(Date.now())
+      return options.expire ? '0' : String(Date.now())
     },
     setItem() {},
   }
@@ -1544,6 +1558,24 @@ function createResumeHarness(options = {}) {
           }),
         },
       }
+    if (name === './ExportCustody')
+      return {
+        exportCustody: {
+          snapshot: () => mode,
+          resolveMode: () =>
+            options.modeRead
+              ? options.modeRead(mode)
+              : Promise.resolve(mode.mode),
+        },
+      }
+    if (name === './QueueOutcomeProtocol')
+      return { boundaryLimits: { positions: 10000 } }
+    if (name === './CustodyProtocol')
+      return {
+        requireCustody: (ok, reason) => {
+          if (!ok) throw new Error(reason)
+        },
+      }
     if (name === '../utils/IndexedDB') return { IndexedDB }
     if (name === '../utils/Utils') return { Utils: { isPixiv: () => true } }
     if (name === '../Toast') return { toast: { success() {} } }
@@ -1565,6 +1597,8 @@ function createResumeHarness(options = {}) {
     dataById,
     statesById,
     controlById,
+    mode,
+    cursorCalls: () => cursorCalls,
     fire(name) {
       for (const callback of listeners.get(name) || []) callback()
     },
@@ -1657,6 +1691,114 @@ test('managed final completion retains the native task and persists every comple
   assert.deepEqual([...h.statesById.get(101).states], [1, 1])
   assert.equal(h.metaByUrl.get(url).stateSummary.completed, 2)
   assert.equal(h.dataById.has(1010), true)
+})
+
+/** 包含已完成和待处理位置的现存断点；任务早于普通过期阈值。 */
+function retainedResumeHarness(options = {}) {
+  const url = 'https://www.pixiv.net/en/users/1'
+  const results = [
+    { id: '1', original: 'first' },
+    { id: '2', original: 'second' },
+  ]
+  const meta = {
+    id: 101,
+    url,
+    URLWhenCrawlStart: url,
+    part: 1,
+    date: new Date(0),
+    stateSummary: { total: 2, completed: 1, pending: 1, inProgress: 0 },
+  }
+  const h = createResumeHarness({
+    url,
+    custodyMode: 'managed',
+    initialResults: results,
+    metaByUrl: { [url]: meta },
+    statesById: { 101: { id: 101, states: [1, -1] } },
+    dataById: { 1010: { id: 1010, data: results } },
+    ...options,
+  })
+  h.downloadStates.states = [1, -1]
+  h.store.URLWhenCrawlStart = url
+  h.store.crawlCompleteTime = meta.date
+  return { ...h, meta, results, url }
+}
+
+test('managed startup and bulk cleanup preserve checkpoints before queue ownership is rebound', async () => {
+  const h = retainedResumeHarness({ expire: true })
+  await h.resume.ready
+  assert.equal(h.cursorCalls(), 0)
+  h.resume.taskId = 101
+  h.resume.currentMeta = h.meta
+  const generation = h.resume.persistenceGeneration
+  await h.resume.clearSavedCrawl()
+  await h.resume.clearData('downloadStop')
+  await h.resume.clearExired()
+  assert.equal(h.resume.persistenceGeneration, generation)
+  assert.equal(h.resume.taskId, 101)
+  assert.equal(h.metaByUrl.get(h.url).id, 101)
+  assert.deepEqual(h.statesById.get(101).states, [1, -1])
+  assert.deepEqual(h.dataById.get(1010).data, h.results)
+  assert.equal(h.controlById.get('shared').generation, 0)
+})
+
+test('a delayed or failed mode read cannot run startup expiry or bulk clearing', async () => {
+  for (const fails of [false, true]) {
+    let release
+    const h = retainedResumeHarness({
+      expire: true,
+      custodyMode: 'unknown',
+      modeRead: (mode) =>
+        new Promise((resolve, reject) => {
+          release = () => {
+            mode.failed = fails
+            if (fails) reject(new Error('mode unavailable'))
+            else {
+              mode.mode = 'managed'
+              resolve()
+            }
+          }
+        }),
+    })
+    assert.equal(h.getCalls.length, 0)
+    await h.resume.clearSavedCrawl()
+    assert.equal(h.dataById.has(1010), true)
+    release()
+    if (fails) await assert.rejects(h.resume.ready, /mode unavailable/)
+    else await h.resume.ready
+    assert.equal(h.cursorCalls(), 0)
+    assert.equal(h.metaByUrl.get(h.url).id, 101)
+    assert.deepEqual(h.statesById.get(101).states, [1, -1])
+  }
+})
+
+test('identical managed result events keep the task id; same-count membership, version or bitmap changes cannot replace it', async () => {
+  const h = retainedResumeHarness()
+  await h.resume.ready
+  await h.resume.saveData(h.url)
+  assert.equal(h.resume.taskId, 101)
+  assert.equal(h.putManyCalls.length, 0)
+  for (const change of ['membership', 'version', 'bitmap']) {
+    h.store.result = structuredClone(h.results)
+    h.downloadStates.states = [1, -1]
+    if (change === 'membership') h.store.result.reverse()
+    if (change === 'version') h.store.result[0].original = 'changed'
+    if (change === 'bitmap') h.downloadStates.states = [-1, 1]
+    await assert.rejects(h.resume.saveData(h.url), /explicit retirement/)
+    assert.equal(h.metaByUrl.get(h.url).id, 101)
+    assert.deepEqual(h.statesById.get(101).states, [1, -1])
+    assert.deepEqual(h.dataById.get(1010).data, h.results)
+    assert.equal(h.putManyCalls.length, 0)
+  }
+})
+
+test('confirmed manual startup retains ordinary expiry behavior', async () => {
+  const h = retainedResumeHarness({ custodyMode: 'manual', expire: true })
+  await h.resume.ready
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(h.cursorCalls(), 1)
+  assert.equal(h.metaByUrl.size, 0)
+  assert.equal(h.statesById.size, 0)
+  assert.equal(h.dataById.size, 0)
 })
 
 test('late settled skip re-arms native checkpoint persistence after an earlier timer consumed skipDownload', async () => {

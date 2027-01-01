@@ -94,7 +94,10 @@ export async function saveCustodyCopy(
       'producer acknowledgement changed'
     )
     downloadId = row.downloadId
-    requireCustody(row.state !== 'unresolved', 'copy requires recovery')
+    requireCustody(
+      !['unresolved', 'retry'].includes(row.state),
+      'copy requires recovery'
+    )
     return row
   }
 
