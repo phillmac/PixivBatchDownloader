@@ -178,6 +178,14 @@ function harness() {
     ...extra,
   })
   h.send = (request, sender = h.sender) => h.listeners.at(-1)(request, sender)
+  h.release = (row) =>
+    h.send(
+      h.bound(row, 'release', {
+        handoffDigest: h.protocol.custodyDigest(
+          h.load('serviceWorker/CustodyJournal.ts').handoffRecord(row)
+        ),
+      })
+    )
   h.complete = () => {
     for (const item of h.items)
       Object.assign(item, { state: 'complete', bytesReceived: 3 })
@@ -919,16 +927,22 @@ test('more than one block of retained handoffs does not exhaust the unsettled-co
       owner: template.owner,
       state: 'reserved',
     })
-    await h.journal.update(intent.copy, (row) => ({
+    const acknowledged = await h.journal.update(intent.copy, (row) => ({
       ...row,
       state: 'acknowledged',
       downloadId: n + 1,
       readyDigest: 'a'.repeat(64),
     }))
+    await h.release(acknowledged)
   }
   assert.equal((await h.send(h.request('f'.repeat(32)))).state, 'saving')
   assert.equal(h.calls.length, 2)
   assert.equal((await h.journal.read(template.copy)).state, 'acknowledged')
+  const pending = await h.send({ msg: 'ppbd_custody_pending' })
+  assert.deepEqual(structuredClone(pending.map((row) => row.copy)), [
+    template.copy,
+    'f'.repeat(32),
+  ])
 })
 
 test('actual native outcome client binds a version before work and observes committed worker results', async () => {
@@ -1105,6 +1119,149 @@ test('a lost notification is recovered by reading the committed handoff without 
   assert.equal(h.calls.length, 1)
   assert.equal(h.messages.length, 0)
   assert.equal(h.reads, 1)
+})
+
+test('host release requires committed acknowledgement, exact digest and owner without changing native success', async () => {
+  const h = await outcomeHarness()
+  await h.begin()
+  const saving = await h.send(h.request())
+  await assert.rejects(
+    h.send(h.bound(saving, 'release', { handoffDigest: 'a'.repeat(64) })),
+    /missing committed handoff/
+  )
+  h.complete()
+  await h.send(h.bound(saving, 'reconcile'))
+  await assert.rejects(
+    h.send(h.bound(saving, 'release', { handoffDigest: 'a'.repeat(64) })),
+    /missing committed handoff/
+  )
+  const ack = await h.send(
+    h.bound(saving, 'acknowledge', { readyDigest: 'b'.repeat(64) })
+  )
+  await assert.rejects(
+    h.send(h.bound(ack, 'release', { handoffDigest: 'a'.repeat(64) })),
+    /release changed/
+  )
+  const record = h.load('serviceWorker/CustodyJournal.ts').handoffRecord(ack)
+  assert.deepEqual(structuredClone(record), {
+    schema: 1,
+    copy: ack.copy,
+    intent_sha256: ack.intentDigest,
+    ready_sha256: ack.readyDigest,
+    download_id: ack.downloadId,
+    owner: {
+      tab: 3,
+      browserDocument: h.sender.documentId,
+      document: ack.owner.document,
+    },
+  })
+  const request = h.bound(ack, 'release', {
+    handoffDigest: h.protocol.custodyDigest(record),
+  })
+  await assert.rejects(
+    h.send(request, { ...h.sender, documentId: 'e'.repeat(32) }),
+    /owner changed/
+  )
+  const released = await h.send(request)
+  assert.equal(released.state, 'released')
+  assert.equal(
+    (
+      await h.send(
+        h.bound(released, 'acknowledge', { readyDigest: ack.readyDigest })
+      )
+    ).state,
+    'released'
+  )
+  const saved = await h.finish('complete')
+  assert.equal(saved.state, 'saved')
+  assert.equal(saved.copies[released.copy].state, 'released')
+  h.items.length = 0 // The archive may now hold the bytes outside browser history.
+  h.restart()
+  assert.equal((await h.send(request)).handoffDigest, released.handoffDigest)
+  assert.equal((await h.send(h.bound(released, 'reconcile'))).state, 'released')
+  assert.equal((await h.send({ msg: 'ppbd_custody_pending' })).length, 0)
+  assert.equal((await h.journal.page()).length, 1)
+  assert.equal(h.calls.length, 1)
+})
+
+test('failed release commit retains acknowledgement and lost successful reply is recovered by a read', async () => {
+  const h = await outcomeHarness()
+  await h.begin()
+  const ack = await h.seal()
+  h.abortWrite = h.writes + 1
+  await assert.rejects(h.release(ack), /aborted/)
+  assert.equal((await h.journal.read(ack.copy)).state, 'acknowledged')
+  assert.equal((await h.send({ msg: 'ppbd_custody_pending' })).length, 1)
+  const released = await h.release(ack)
+  h.restart()
+  assert.equal(
+    (await h.send(h.bound(ack, 'read'))).handoffDigest,
+    released.handoffDigest
+  )
+  assert.equal((await h.finish('complete')).state, 'saved')
+  assert.equal(h.calls.length, 1)
+})
+
+test('producer may observe archive eligibility before its next read without waiting on archive completion', async () => {
+  const h = await producerHarness()
+  h.beforeRead = async (message) => h.release(await h.ack(message.copy))
+  const row = await h.save()
+  assert.equal(row.state, 'released')
+  assert.equal(h.calls.length, 1)
+  assert.equal(h.revoked.length, 1)
+  assert.equal((await h.attempt.finish('complete')).state, 'saved')
+  assert.equal(h.native.snapshot().pendingWrites, 0)
+})
+
+test('pending cursor returns bounded sorted states and skips retained history without losing later or earlier copies', async () => {
+  const h = harness()
+  const template = await h.send(h.request())
+  for (let n = 1; n <= 130; n++) {
+    const intent = h.protocol.copyIntent(
+      n.toString(16).padStart(32, '0'),
+      h.identity
+    )
+    await h.journal.reserve({
+      copy: intent.copy,
+      intent,
+      intentDigest: h.protocol.custodyDigest(intent),
+      owner: template.owner,
+      state: 'reserved',
+    })
+    if (n % 3 === 0)
+      await h.journal.update(intent.copy, (row) => ({
+        ...row,
+        state: 'complete',
+        downloadId: n + 1,
+      }))
+  }
+  const first = await h.send({ msg: 'ppbd_custody_pending' })
+  const second = await h.send({
+    msg: 'ppbd_custody_pending',
+    after: first.at(-1).copy,
+  })
+  const third = await h.send({
+    msg: 'ppbd_custody_pending',
+    after: second.at(-1).copy,
+  })
+  assert.deepEqual([first.length, second.length, third.length], [64, 64, 3])
+  const all = [...first, ...second, ...third].map((row) => row.copy)
+  assert.equal(new Set(all).size, 131)
+  assert.deepEqual([...all].sort(), all)
+  const between = '00000000000000000000000000000000'
+  assert.equal(
+    (await h.send({ msg: 'ppbd_custody_pending', after: between }))[0].copy,
+    all[0]
+  )
+  assert.equal(
+    (await h.send({ msg: 'ppbd_custody_pending', after: 'f'.repeat(32) }))
+      .length,
+    0
+  )
+  await assert.rejects(
+    h.send({ msg: 'ppbd_custody_pending', after: 'invalid' }),
+    /cursor/
+  )
 })
 
 test('browser completion alone leaves the producer and native writes pending until host acknowledgement', async () => {

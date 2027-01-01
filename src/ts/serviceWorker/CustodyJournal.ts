@@ -33,8 +33,10 @@ export interface CustodyRow {
     | 'complete'
     | 'unresolved'
     | 'acknowledged'
+    | 'released'
   downloadId?: number
   readyDigest?: string
+  handoffDigest?: string
   reason?:
     | 'create-unacknowledged'
     | 'missing'
@@ -60,6 +62,7 @@ export function validateCustodyRow(value: unknown): CustodyRow {
         'state',
         'downloadId',
         'readyDigest',
+        'handoffDigest',
         'reason',
       ].includes(key)
     ),
@@ -99,6 +102,7 @@ export function validateCustodyRow(value: unknown): CustodyRow {
       'complete',
       'unresolved',
       'acknowledged',
+      'released',
     ].includes(row.state),
     'unknown copy state'
   )
@@ -107,7 +111,7 @@ export function validateCustodyRow(value: unknown): CustodyRow {
       (Number.isSafeInteger(row.downloadId) && row.downloadId >= 0),
     'invalid browser download id'
   )
-  if (['saving', 'complete', 'acknowledged'].includes(row.state))
+  if (['saving', 'complete', 'acknowledged', 'released'].includes(row.state))
     requireCustody(row.downloadId !== undefined, 'missing browser download id')
   requireCustody(
     row.reason === undefined ||
@@ -129,8 +133,14 @@ export function validateCustodyRow(value: unknown): CustodyRow {
     'invalid ready digest'
   )
   requireCustody(
-    (row.state === 'acknowledged') === (row.readyDigest !== undefined),
+    hasLocalHandoff(row.state) === (row.readyDigest !== undefined),
     'unbound acknowledgement'
+  )
+  requireCustody(
+    (row.state === 'released') === (row.handoffDigest !== undefined) &&
+      (row.handoffDigest === undefined ||
+        row.handoffDigest === custodyDigest(handoffRecord(row))),
+    'unbound archive release'
   )
   requireCustody(
     new TextEncoder().encode(JSON.stringify(row)).length <=
@@ -138,6 +148,33 @@ export function validateCustodyRow(value: unknown): CustodyRow {
     'journal row too large'
   )
   return row
+}
+
+/** 主机确认后即可提交原生结果；released 仅表示归档可开始，不表示上传完成。 */
+export function hasLocalHandoff(state: string) {
+  return state === 'acknowledged' || state === 'released'
+}
+
+/** 主机发布的不可变交接记录；只有确认已提交后才允许独立 mover 接管。 */
+export function handoffRecord(row: CustodyRow) {
+  requireCustody(
+    hasLocalHandoff(row.state) &&
+      isHex(row.readyDigest) &&
+      Number.isSafeInteger(row.downloadId),
+    'missing committed handoff'
+  )
+  return {
+    schema: 1,
+    copy: row.copy,
+    intent_sha256: row.intentDigest,
+    ready_sha256: row.readyDigest,
+    download_id: row.downloadId,
+    owner: {
+      tab: row.owner.tab,
+      browserDocument: row.owner.browserDocument,
+      document: row.owner.document,
+    },
+  }
 }
 
 /** 提交事务后才返回，不依赖 request.onsuccess 作为落盘证明。 */
@@ -245,6 +282,67 @@ export class CustodyJournal {
     })
   }
 
+  /** 仅枚举尚未完成主机交接的副本；状态索引跳过历史记录，单页最多 64 条。 */
+  async pending(after?: string): Promise<CustodyRow[]> {
+    requireCustody(
+      after === undefined || isHex(after, 32),
+      'invalid copy cursor'
+    )
+    const db = await this.open()
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction('copies', 'readonly')
+      const index = tx.objectStore('copies').index('state')
+      const rows: CustodyRow[] = []
+      for (const state of [
+        'reserved',
+        'creating',
+        'saving',
+        'complete',
+        'unresolved',
+        'acknowledged',
+      ]) {
+        let count = 0
+        const request = index.openCursor(IDBKeyRange.only(state))
+        request.onsuccess = () => {
+          try {
+            const cursor = request.result
+            if (!cursor) return
+            const copy = cursor.primaryKey
+            requireCustody(typeof copy === 'string', 'invalid copy key')
+            if (after !== undefined && copy < after) {
+              cursor.continuePrimaryKey(state, after)
+              return
+            }
+            if (copy === after) {
+              cursor.continue()
+              return
+            }
+            const row = validateCustodyRow(cursor.value)
+            requireCustody(
+              row.copy === copy && row.state === state,
+              'copy index changed'
+            )
+            rows.push(row)
+            if (++count < custodyLimits.page) cursor.continue()
+          } catch (error) {
+            tx.abort()
+            reject(error)
+          }
+        }
+      }
+      tx.oncomplete = () =>
+        resolve(
+          rows
+            .sort((a, b) => (a.copy < b.copy ? -1 : 1))
+            .slice(0, custodyLimits.page)
+        )
+      tx.onabort = () =>
+        reject(tx.error || new Error('Local custody read aborted'))
+      tx.onerror = () =>
+        reject(tx.error || new Error('Local custody transaction aborted'))
+    })
+  }
+
   /** 精确按副本键读取，避免每次确认都读取整页。 */
   async read(copy: string): Promise<CustodyRow> {
     requireCustody(isHex(copy, 32), 'invalid copy id')
@@ -337,16 +435,20 @@ export class CustodyJournal {
               // 已确认的记录继续保留用于恢复及防止重发，但不占用未交接副本的预算。
               const acknowledged = store.index('state').count('acknowledged')
               acknowledged.onsuccess = () => {
-                try {
-                  requireCustody(
-                    count.result - acknowledged.result < custodyLimits.pending,
-                    'pending copy limit'
-                  )
-                  store.add(row)
-                  result = { created: true, row }
-                } catch (error) {
-                  tx.abort()
-                  reject(error)
+                const released = store.index('state').count('released')
+                released.onsuccess = () => {
+                  try {
+                    requireCustody(
+                      count.result - acknowledged.result - released.result <
+                        custodyLimits.pending,
+                      'pending copy limit'
+                    )
+                    store.add(row)
+                    result = { created: true, row }
+                  } catch (error) {
+                    tx.abort()
+                    reject(error)
+                  }
                 }
               }
             }
