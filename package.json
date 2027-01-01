@@ -24,6 +24,7 @@
     "eslint": "^9.12.0",
     "eslint-config-prettier": "^9.1.0",
     "eslint-plugin-prettier": "^5.2.1",
+    "fake-indexeddb": "6.2.9",
     "less": "^4.2.0",
     "prettier": "^3.3.3",
     "recursive-copy": "^2.0.14",
@@ -35,6 +36,7 @@
     "webpack-cli": "^5.1.4"
   },
   "dependencies": {
+    "@noble/hashes": "2.5.1",
     "webextension-polyfill": "^0.12.0"
   }
 }

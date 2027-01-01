@@ -23,6 +23,7 @@ function diagnosticsLoader(context, dependencies = {}) {
       filename: file,
     })((name) => {
       if (Object.hasOwn(dependencies, name)) return dependencies[name]
+      if (name === '@noble/hashes/sha2.js') return require(name)
       if (name.startsWith('.'))
         return load(path.resolve(path.dirname(file), name + '.ts'))
       throw new Error(`unexpected require ${name}`)

@@ -1,5 +1,6 @@
 import { missingAssetRequest, MissingAsset } from '../download/MissingAssets'
 import { handleSettingPatch } from './SettingPersistence'
+import { custodyWorker } from './CustodyWorker'
 import './CrawlRateCoordinator'
 import './ManageFollowing'
 import './CheckDownloadCount'
@@ -534,6 +535,8 @@ browser.runtime.onMessage.addListener(async function (
   sender: browser.Runtime.MessageSender
 ) {
   const tabId = sender.tab?.id
+  const custody = custodyWorker.handle(msg, sender)
+  if (custody) return custody
   const settingPatch = handleSettingPatch(msg)
   if (settingPatch) return settingPatch
 
