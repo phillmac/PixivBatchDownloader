@@ -1,0 +1,686 @@
+const assert = require('node:assert/strict')
+const { createHash } = require('node:crypto')
+const { execFileSync } = require('node:child_process')
+const test = require('node:test')
+const vm = require('node:vm')
+const { IDBFactory, IDBKeyRange } = require('fake-indexeddb')
+const { diagnosticsLoader } = require('./helpers/diagnostics-harness.cjs')
+
+/** 实际 worker 入口、事务和协议；不使用真实浏览器、网络或生产文件。 */
+function harness() {
+  const h = {
+    writes: 0,
+    strict: [],
+    calls: [],
+    items: [],
+    messages: [],
+    listeners: [],
+    factory: new IDBFactory(),
+  }
+  const noop = () => {}
+  const indexedDB = {
+    open(...args) {
+      if (h.unavailable) {
+        const request = { error: null }
+        queueMicrotask(() => request.onerror())
+        return request
+      }
+      const request = h.factory.open(...args)
+      request.addEventListener('success', () => {
+        const db = request.result,
+          transaction = db.transaction.bind(db)
+        db.transaction = (...args) => {
+          const tx = transaction(...args)
+          if (args[1] === 'readwrite') {
+            h.writes++
+            h.strict.push(args[2]?.durability)
+            tx.addEventListener('complete', () => h.onCommit?.())
+            if (
+              h.abortWrite === h.writes ||
+              (h.abortFrom && h.writes >= h.abortFrom)
+            )
+              queueMicrotask(() => tx.abort())
+          }
+          return tx
+        }
+      })
+      return request
+    },
+  }
+  h.browser = {
+    action: { onClicked: { addListener: noop } },
+    runtime: {
+      onInstalled: { addListener: noop },
+      onConnect: { addListener: noop },
+      onMessage: { addListener: (fn) => h.listeners.push(fn) },
+    },
+    tabs: {
+      onRemoved: { addListener: noop },
+      onUpdated: { addListener: noop },
+      async sendMessage(tab, message, options) {
+        if (h.deliveryError) throw new Error('lost delivery')
+        if (options?.documentId && options.documentId !== h.currentDocument)
+          throw new Error('owner unloaded')
+        h.messages.push({ tab, message, options, document: h.currentDocument })
+      },
+    },
+    downloads: {
+      onChanged: {
+        addListener: (fn) => {
+          h.onChanged = fn
+        },
+      },
+      async download(options) {
+        h.calls.push(options)
+        const rows = await h.journal.page()
+        assert.equal(
+          rows.find((row) => options.filename.includes(row.copy)).state,
+          'creating'
+        )
+        if (h.onDownload) return h.onDownload(options)
+        const id = h.items.length + 1
+        h.items.push({
+          id,
+          filename: '/downloads/' + options.filename,
+          exists: true,
+          state: 'in_progress',
+          bytesReceived: 0,
+          totalBytes: 3,
+        })
+        return id
+      },
+      async search(query) {
+        h.search = query
+        if (h.readError) throw new Error('browser read unavailable')
+        return structuredClone(
+          h.items
+            .filter((item) =>
+              query.id !== undefined
+                ? item.id === query.id
+                : new RegExp(query.filenameRegex).test(item.filename)
+            )
+            .slice(0, query.limit)
+        )
+      },
+    },
+    storage: {
+      local: {
+        async get() {
+          return {}
+        },
+        async set() {},
+        async remove() {},
+      },
+    },
+  }
+  const dependencies = {
+    'webextension-polyfill': h.browser,
+    '../Config': { Config: {} },
+    './SettingPersistence': { handleSettingPatch: () => undefined },
+    './CrawlRateCoordinator': {},
+    './ManageFollowing': {},
+    './CheckDownloadCount': {},
+    '../download/MissingAssets': {},
+    './DownloadWorkerDiagnostics': { downloadWorkerDiagnostics: {} },
+    './AssetAttemptJournal': {},
+  }
+  h.restart = () => {
+    h.context = vm.createContext({
+      indexedDB,
+      IDBKeyRange,
+      TextEncoder,
+      Blob,
+      Uint8Array,
+      navigator: { userAgent: 'Chrome' },
+      console,
+      URL,
+      setInterval: noop,
+    })
+    h.load = diagnosticsLoader(h.context, dependencies)
+    h.protocol = h.load('download/CustodyProtocol.ts')
+    h.journal = new (h.load('serviceWorker/CustodyJournal.ts').CustodyJournal)()
+    h.listeners.length = 0
+    h.load('serviceWorker/background.ts')
+  }
+  h.restart()
+  h.sender = {
+    tab: { id: 3 },
+    frameId: 0,
+    documentId: 'C7573765C5CB35E8E02491010AED7FFD',
+  }
+  h.currentDocument = h.sender.documentId
+  h.identity = {
+    queue: '1'.repeat(64),
+    position: 7,
+    work: '100',
+    page: 2,
+    version: '2'.repeat(64),
+    kind: 'original',
+    archive_key: 'pixiv/例/100_p0002.png',
+    bytes: 3,
+    sha256: createHash('sha256').update('abc').digest('hex'),
+  }
+  h.request = (copy = '3'.repeat(32), change = {}) => ({
+    msg: 'ppbd_custody_save',
+    intent: h.protocol.copyIntent(copy, { ...h.identity, ...change }),
+    document: '123-456:7',
+    diagnostic: 'task-1',
+    blobURL: 'blob:https://www.pixiv.net/test',
+    noReply: false,
+  })
+  h.bound = (row, msg, extra = {}) => ({
+    msg: 'ppbd_custody_' + msg,
+    copy: row.copy,
+    intentDigest: row.intentDigest,
+    document: row.owner.document,
+    ...extra,
+  })
+  h.send = (request, sender = h.sender) => h.listeners.at(-1)(request, sender)
+  h.complete = () => {
+    for (const item of h.items)
+      Object.assign(item, { state: 'complete', bytesReceived: 3 })
+  }
+  return h
+}
+
+test('unavailable journal never authorizes a save; a later bounded attempt can reopen it', async () => {
+  const h = harness(),
+    request = h.request()
+  h.unavailable = true
+  await assert.rejects(h.send(request), /database unavailable/)
+  assert.equal(h.calls.length, 0)
+  h.unavailable = false
+  assert.equal((await h.send(request)).state, 'saving')
+  assert.equal(h.calls.length, 1)
+})
+
+test('browser document tokens and UUIDs remain exact across journal restore and handoff', async () => {
+  for (const documentId of [
+    'C7573765C5CB35E8E02491010AED7FFD',
+    '12345678-1234-1234-1234-123456789abc',
+  ]) {
+    const h = harness()
+    h.sender.documentId = documentId
+    h.currentDocument = documentId
+    const row = await h.send(h.request())
+    h.restart()
+    assert.equal(
+      (await h.journal.read(row.copy)).owner.browserDocument,
+      documentId
+    )
+    h.complete()
+    await h.send(h.bound(row, 'reconcile'))
+    await h.send(h.bound(row, 'acknowledge', { readyDigest: 'a'.repeat(64) }))
+    assert.equal(h.messages[0].options.documentId, documentId)
+    const differentCase =
+      documentId === documentId.toLowerCase()
+        ? documentId.toUpperCase()
+        : documentId.toLowerCase()
+    await assert.rejects(
+      h.send(h.bound(row, 'read'), { ...h.sender, documentId: differentCase }),
+      /copy owner changed/
+    )
+  }
+})
+
+test('absent or malformed browser document tokens fail before reserving or saving', async () => {
+  for (const documentId of [
+    undefined,
+    '',
+    'a'.repeat(31),
+    'g'.repeat(32),
+    '-'.repeat(36),
+    '123456781234-1234-1234-123456789abc',
+    'a'.repeat(200),
+  ]) {
+    const h = harness()
+    await assert.rejects(
+      h.send(h.request(), { ...h.sender, documentId }),
+      /missing browser document identity/
+    )
+    assert.equal(h.calls.length, 0)
+    assert.equal((await h.journal.page()).length, 0)
+  }
+})
+
+test('actual worker commits intent before one save; completion awaits durable host acknowledgement', async () => {
+  const h = harness(),
+    request = h.request()
+  const saved = await h.send(request)
+  assert.equal(saved.state, 'saving')
+  assert.deepEqual(structuredClone(h.calls[0]), {
+    url: request.blobURL,
+    filename: `ppbd-custody-v1/${saved.copy}/payload.png`,
+    conflictAction: 'uniquify',
+    saveAs: false,
+  })
+  h.complete()
+  await h.onChanged({ id: saved.downloadId, state: { current: 'complete' } })
+  assert.equal(h.messages.length, 0)
+  const complete = await h.send(h.bound(saved, 'reconcile'))
+  assert.equal(complete.state, 'complete')
+  assert.equal(h.messages.length, 0)
+  const ack = await h.send(
+    h.bound(saved, 'acknowledge', { readyDigest: 'a'.repeat(64) })
+  )
+  assert.equal(ack.state, 'acknowledged')
+  assert.equal(h.messages[0].message.msg, 'ppbd_custody_handoff')
+  assert.equal(h.messages[0].message.copy, saved.copy)
+  assert.deepEqual(structuredClone(h.messages[0].options), {
+    frameId: 0,
+    documentId: h.sender.documentId,
+  })
+  assert.ok(h.strict.every((value) => value === 'strict'))
+})
+
+test('worker replacement and repeated message preserve copy, including lost result delivery', async () => {
+  const h = harness(),
+    request = h.request(),
+    saved = await h.send(request)
+  h.restart()
+  assert.equal((await h.send(request)).downloadId, saved.downloadId)
+  h.complete()
+  await h.send(h.bound(saved, 'reconcile'))
+  h.deliveryError = true
+  const ack = h.bound(saved, 'acknowledge', { readyDigest: 'a'.repeat(64) })
+  await assert.rejects(h.send(ack), /lost delivery/)
+  h.restart()
+  assert.equal((await h.send(h.bound(saved, 'read'))).state, 'acknowledged')
+  h.deliveryError = false
+  await h.send(ack)
+  assert.equal(h.messages.length, 1)
+  assert.equal(h.calls.length, 1)
+  await assert.rejects(
+    h.send({ ...ack, readyDigest: 'b'.repeat(64) }),
+    /handoff changed/
+  )
+})
+
+test('concurrent repeat during browser creation reads the retained intent without another command', async () => {
+  const h = harness(),
+    request = h.request()
+  let entered, finish
+  const creating = new Promise((resolve) => {
+    entered = resolve
+  })
+  const result = new Promise((resolve) => {
+    finish = resolve
+  })
+  h.onDownload = () => {
+    entered()
+    return result
+  }
+  const first = h.send(request)
+  await creating
+  const second = await h.send(request)
+  assert.equal(second.state, 'creating')
+  const observed = await h.send(h.bound(second, 'reconcile'))
+  assert.equal(observed.state, 'creating')
+  assert.equal(h.search, undefined)
+  finish(77)
+  assert.equal((await first).downloadId, 77)
+  assert.equal(h.calls.length, 1)
+})
+
+test('a delayed reconciliation cannot erase a committed handoff acknowledgement', async () => {
+  const h = harness(),
+    row = await h.send(h.request())
+  h.complete()
+  await h.send(h.bound(row, 'reconcile'))
+  let entered, finish
+  const enteredRead = new Promise((resolve) => {
+    entered = resolve
+  })
+  const result = new Promise((resolve) => {
+    finish = resolve
+  })
+  h.browser.downloads.search = () => {
+    entered()
+    return result
+  }
+  const read = h.send(h.bound(row, 'reconcile'))
+  await enteredRead
+  await h.send(h.bound(row, 'acknowledge', { readyDigest: 'a'.repeat(64) }))
+  finish([])
+  assert.equal((await read).state, 'acknowledged')
+  assert.equal((await h.journal.read(row.copy)).state, 'acknowledged')
+})
+
+for (const reason of ['wrong-file', 'ambiguous'])
+  test(`a delayed successful reconciliation cannot erase a committed ${reason} hold`, async () => {
+    const h = harness(),
+      request = h.request()
+    h.abortFrom = 3
+    await assert.rejects(h.send(request), /abort/i)
+    h.abortFrom = undefined
+    const row = await h.journal.read(request.intent.copy)
+    h.complete()
+    const valid = structuredClone(h.items),
+      search = h.browser.downloads.search
+    let entered, finish
+    const enteredRead = new Promise((resolve) => {
+      entered = resolve
+    })
+    const delayed = new Promise((resolve) => {
+      finish = resolve
+    })
+    h.browser.downloads.search = () => {
+      entered()
+      return delayed
+    }
+    const read = h.send(h.bound(row, 'reconcile'))
+    await enteredRead
+    h.browser.downloads.search = search
+    if (reason === 'wrong-file') h.items[0].filename += '.other'
+    else h.items.push({ ...h.items[0], id: 2 })
+    assert.equal((await h.send(h.bound(row, 'reconcile'))).reason, reason)
+    finish(valid)
+    assert.equal((await read).reason, reason)
+    const retained = await h.journal.read(row.copy)
+    assert.equal(retained.state, 'unresolved')
+    assert.equal(retained.reason, reason)
+    await assert.rejects(
+      h.send(h.bound(row, 'acknowledge', { readyDigest: 'a'.repeat(64) })),
+      /incomplete/
+    )
+    assert.equal(h.messages.length, 0)
+    assert.equal(h.calls.length, 1)
+  })
+
+test('navigation during acknowledgement commit cannot deliver an old handoff to the replacement document', async () => {
+  const h = harness(),
+    row = await h.send(h.request())
+  h.complete()
+  await h.send(h.bound(row, 'reconcile'))
+  h.onCommit = () => {
+    h.currentDocument = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+    h.onCommit = undefined
+  }
+  await assert.rejects(
+    h.send(h.bound(row, 'acknowledge', { readyDigest: 'a'.repeat(64) })),
+    /owner unloaded/
+  )
+  const retained = await h.journal.read(row.copy)
+  assert.equal(retained.state, 'acknowledged')
+  assert.equal(retained.owner.browserDocument, h.sender.documentId)
+  assert.equal(retained.readyDigest, 'a'.repeat(64))
+  assert.equal(h.messages.length, 0)
+  assert.equal(h.calls.length, 1)
+})
+
+test('two identical or different saves, including auxiliary copy, use isolated paths', async () => {
+  const h = harness()
+  await h.send(h.request())
+  await h.send(h.request('4'.repeat(32)))
+  await h.send({
+    ...h.request('5'.repeat(32), { sha256: 'b'.repeat(64), kind: 'auxiliary' }),
+    noReply: true,
+  })
+  assert.equal(new Set(h.calls.map((call) => call.filename)).size, 3)
+  assert.ok(h.calls.every((call) => call.conflictAction === 'uniquify'))
+  assert.equal((await h.journal.page()).length, 3)
+})
+
+test('same-copy position, version, body, document or owner substitution never creates a new save', async () => {
+  const h = harness(),
+    request = h.request()
+  const row = await h.send(request)
+  for (const change of [
+    { position: 8 },
+    { version: 'b'.repeat(64) },
+    { page: 3 },
+    { sha256: 'c'.repeat(64) },
+  ])
+    await assert.rejects(
+      h.send(h.request(row.copy, change)),
+      /copy id collision/
+    )
+  await assert.rejects(
+    h.send({ ...request, document: '123-456:8' }),
+    /copy id collision/
+  )
+  await assert.rejects(
+    h.send(request, {
+      ...h.sender,
+      documentId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+    }),
+    /copy id collision/
+  )
+  for (const sender of [
+    { ...h.sender, frameId: 1 },
+    { tab: { id: 3 }, frameId: 0 },
+  ])
+    await assert.rejects(h.send(request, sender), /browser document/)
+  await assert.rejects(
+    h.send(h.bound(row, 'read', { intentDigest: 'f'.repeat(64) })),
+    /copy owner/
+  )
+  assert.equal(h.calls.length, 1)
+})
+
+for (const abortWrite of [1, 2])
+  test(`transaction ${abortWrite} abort before save prevents browser call`, async () => {
+    const h = harness()
+    h.abortWrite = abortWrite
+    await assert.rejects(h.send(h.request()), /abort/i)
+    assert.equal(h.calls.length, 0)
+    const rows = await h.journal.page()
+    assert.equal(rows.length, abortWrite === 1 ? 0 : 1)
+    if (rows.length) assert.equal(rows[0].state, 'unresolved')
+  })
+
+test('post-save persistence failure survives worker replacement without another download', async () => {
+  const h = harness(),
+    request = h.request()
+  h.abortFrom = 3
+  await assert.rejects(h.send(request), /abort/i)
+  assert.equal(h.calls.length, 1)
+  h.abortFrom = undefined
+  h.restart()
+  const row = await h.send(request)
+  assert.equal(row.state, 'creating')
+  h.complete()
+  assert.equal((await h.send(h.bound(row, 'reconcile'))).state, 'complete')
+  assert.equal(h.calls.length, 1)
+})
+
+test('browser API rejected acknowledgement can still be reconciled by unique path', async () => {
+  const h = harness(),
+    request = h.request()
+  h.onDownload = (options) => {
+    h.items.push({
+      id: 50,
+      state: 'complete',
+      exists: true,
+      filename: '/downloads/' + options.filename,
+      bytesReceived: 3,
+      totalBytes: 3,
+    })
+    throw new Error('ack lost after create')
+  }
+  await assert.rejects(h.send(request), /ack lost/)
+  h.restart()
+  const row = await h.send(request)
+  assert.equal(row.reason, 'create-unacknowledged')
+  assert.equal((await h.send(h.bound(row, 'reconcile'))).downloadId, 50)
+  assert.equal(h.calls.length, 1)
+})
+
+test('read failure is retryable without mutation; incomplete or missing save cannot be acknowledged', async () => {
+  const h = harness(),
+    row = await h.send(h.request())
+  h.readError = true
+  await assert.rejects(h.send(h.bound(row, 'reconcile')), /read unavailable/)
+  assert.equal((await h.journal.read(row.copy)).state, 'saving')
+  h.readError = false
+  assert.equal((await h.send(h.bound(row, 'reconcile'))).state, 'saving')
+  const ack = h.bound(row, 'acknowledge', { readyDigest: 'a'.repeat(64) })
+  await assert.rejects(h.send(ack), /incomplete/)
+  h.items[0].state = 'interrupted'
+  assert.equal((await h.send(h.bound(row, 'reconcile'))).reason, 'interrupted')
+  h.items.length = 0
+  assert.equal((await h.send(h.bound(row, 'reconcile'))).reason, 'missing')
+  await assert.rejects(h.send(ack), /incomplete/)
+  assert.equal(h.messages.length, 0)
+})
+
+test('wrong path, vanished file, wrong length and ambiguous creations retain unresolved bytes', async () => {
+  for (const kind of ['path', 'vanished', 'length', 'ambiguous']) {
+    const h = harness(),
+      request = h.request()
+    if (kind === 'ambiguous') h.abortFrom = 3
+    let row
+    try {
+      row = await h.send(request)
+    } catch {
+      row = await h.journal.read(request.intent.copy)
+    }
+    h.abortFrom = undefined
+    h.complete()
+    if (kind === 'path') h.items[0].filename += '.other'
+    if (kind === 'vanished') h.items[0].exists = false
+    if (kind === 'length') h.items[0].bytesReceived--
+    if (kind === 'ambiguous')
+      h.items.push({
+        ...h.items[0],
+        id: 2,
+        filename: h.items[0].filename + '.other',
+      })
+    const result = await h.send(h.bound(row, 'reconcile'))
+    assert.equal(result.state, 'unresolved', kind)
+    assert.equal(h.messages.length, 0)
+    assert.equal(h.calls.length, 1)
+  }
+})
+
+test('failed acknowledgement commit never delivers success; wrong document cannot acknowledge', async () => {
+  const h = harness(),
+    row = await h.send(h.request())
+  h.complete()
+  await h.send(h.bound(row, 'reconcile'))
+  h.abortWrite = h.writes + 1
+  const ack = h.bound(row, 'acknowledge', { readyDigest: 'a'.repeat(64) })
+  await assert.rejects(h.send(ack), /abort/i)
+  assert.equal((await h.journal.read(row.copy)).state, 'complete')
+  await assert.rejects(
+    h.send(ack, {
+      ...h.sender,
+      documentId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+    }),
+    /copy owner/
+  )
+  assert.equal(h.messages.length, 0)
+})
+
+test('bounded journal pages and capacity preserve pending rows without eviction', async () => {
+  const h = harness(),
+    base = await h.send(h.request())
+  for (let n = 1; n < h.protocol.custodyLimits.pending; n++) {
+    const copy = n.toString(16).padStart(32, '0'),
+      intent = h.protocol.copyIntent(copy, h.identity)
+    await h.journal.reserve({
+      copy,
+      intent,
+      intentDigest: h.protocol.custodyDigest(intent),
+      owner: base.owner,
+      state: 'reserved',
+    })
+  }
+  await assert.rejects(h.send(h.request('f'.repeat(32))), /pending copy limit/)
+  let count = 0,
+    after
+  do {
+    const page = await h.journal.page(after)
+    assert.ok(page.length <= 64)
+    if (!page.length) break
+    count += page.length
+    after = page.at(-1).copy
+  } while (true)
+  assert.equal(count, 256)
+  assert.equal(h.calls.length, 1)
+})
+
+test('incremental digest matches independent SHA-256 and checks incomplete chunks or lost ownership', async () => {
+  const h = harness(),
+    { payloadDigest, custodyLimits } = h.protocol
+  const bytes = Buffer.alloc(custodyLimits.chunk * 2 + 7, 55),
+    blob = new Blob([bytes])
+  let largest = 0,
+    slices = 0
+  const bounded = {
+    size: blob.size,
+    slice(start, end) {
+      largest = Math.max(largest, end - start)
+      slices++
+      return blob.slice(start, end)
+    },
+  }
+  assert.equal(
+    await payloadDigest(bounded, () => true),
+    createHash('sha256').update(bytes).digest('hex')
+  )
+  assert.equal(slices, 3)
+  assert.ok(largest <= custodyLimits.chunk)
+  await assert.rejects(
+    payloadDigest({ size: 3, slice: () => new Blob(['ab']) }, () => true),
+    /incomplete blob/
+  )
+  await assert.rejects(
+    payloadDigest(blob, () => false),
+    /ownership changed/
+  )
+  await assert.rejects(
+    payloadDigest(new Blob([]), () => true),
+    /file length/
+  )
+})
+
+test('canonical intent and SHA-256 match the host Python JSON convention', () => {
+  const h = harness()
+  const intent = h.request('3'.repeat(32), {
+    archive_key: 'pixiv/例😀/image.png',
+  }).intent
+  const expected = JSON.parse(
+    execFileSync(
+      'python3',
+      [
+        '-I',
+        '-B',
+        '-c',
+        'import sys,json,hashlib; v=json.load(sys.stdin); s=json.dumps(v,ensure_ascii=True,sort_keys=True,separators=(",",":"),allow_nan=False)+"\\n"; print(json.dumps(dict(canonical=s,sha256=hashlib.sha256(s.encode()).hexdigest())))',
+      ],
+      { input: JSON.stringify(intent), encoding: 'utf8' }
+    )
+  )
+  assert.equal(h.protocol.canonical(intent), expected.canonical)
+  assert.equal(h.protocol.custodyDigest(intent), expected.sha256)
+})
+
+test('canonical protocol has ASCII escaping and fixed identity fields; rejects unsafe targets', () => {
+  const h = harness(),
+    { canonical, copyIntent } = h.protocol
+  assert.equal(
+    canonical({ z: '例😀\u007f', a: 7 }),
+    '{"a":7,"z":"\\u4f8b\\ud83d\\ude00\\u007f"}\n'
+  )
+  for (const archive_key of [
+    '../file.png',
+    '/abs.png',
+    'x/./y.png',
+    'x\\y.png',
+    'a/hidden',
+    'x/\u0000.png',
+  ])
+    assert.throws(
+      () => copyIntent('3'.repeat(32), { ...h.identity, archive_key }),
+      /archive key/
+    )
+  assert.throws(
+    () => copyIntent('3'.repeat(32), { ...h.identity, position: -1 }),
+    /position/
+  )
+  assert.throws(
+    () => copyIntent('3'.repeat(32), { ...h.identity, extra: true }),
+    /identity fields/
+  )
+})

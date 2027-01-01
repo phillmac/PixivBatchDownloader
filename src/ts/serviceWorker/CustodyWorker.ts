@@ -1,0 +1,267 @@
+import browser from 'webextension-polyfill'
+import {
+  CopyIntent,
+  canonical,
+  copyIntent,
+  copyPath,
+  custodyDigest,
+  isBrowserDocument,
+  isHex,
+  requireCustody,
+} from '../download/CustodyProtocol'
+import { CustodyJournal, CustodyRow } from './CustodyJournal'
+
+/** 只在明确的 custody 消息中使用；旧流程仍由既有 worker 处理。 */
+export class CustodyWorker {
+  /** 保存意图与主机确认均经过严格 IndexedDB 事务。 */
+  private journal = new CustodyJournal()
+  /** 仅用于避免当前 worker 在 downloads.download 尚未返回时过早检查。 */
+  private creating = new Set<string>()
+
+  /** 限定顶层专用文档，并使用浏览器提供的文档身份防止替换后的页面接收结果。 */
+  private sender(sender: browser.Runtime.MessageSender) {
+    requireCustody(
+      sender.tab?.id !== undefined &&
+        sender.frameId === 0 &&
+        'documentId' in sender &&
+        isBrowserDocument(sender.documentId),
+      'missing browser document identity'
+    )
+    return { tab: sender.tab.id, browserDocument: sender.documentId }
+  }
+
+  /** 复制身份、文档和私有摘要必须一起匹配；消息本身不能证明文件已安全落盘。 */
+  private bound(
+    row: CustodyRow,
+    request: Record<string, unknown>,
+    sender: browser.Runtime.MessageSender
+  ) {
+    const owner = this.sender(sender)
+    requireCustody(
+      row.intentDigest === request.intentDigest &&
+        row.owner.document === request.document &&
+        row.owner.tab === owner.tab &&
+        row.owner.browserDocument === owner.browserDocument,
+      'copy owner changed'
+    )
+    return row
+  }
+
+  /** 有界单条读取，不扫描浏览器历史或整个原生下载数据库。 */
+  private async row(request: Record<string, unknown>) {
+    requireCustody(isHex(request.copy, 32), 'invalid copy id')
+    return this.journal.read(request.copy)
+  }
+
+  /** 单次保存调用；丢失回复后只返回原状态，不重发 downloads.download。 */
+  private async save(
+    request: Record<string, unknown>,
+    sender: browser.Runtime.MessageSender
+  ) {
+    const owner = this.sender(sender)
+    requireCustody(
+      request.intent && typeof request.intent === 'object',
+      'missing copy intent'
+    )
+    const supplied = request.intent as CopyIntent
+    const intent = copyIntent(supplied.copy, supplied.identity)
+    requireCustody(
+      canonical(supplied) === canonical(intent),
+      'changed copy intent'
+    )
+    requireCustody(
+      typeof request.document === 'string' &&
+        typeof request.diagnostic === 'string' &&
+        typeof request.blobURL === 'string' &&
+        typeof request.noReply === 'boolean',
+      'missing producer binding'
+    )
+    const row: CustodyRow = {
+      copy: intent.copy,
+      intent,
+      intentDigest: custodyDigest(intent),
+      state: 'reserved',
+      owner: {
+        ...owner,
+        document: request.document,
+        diagnostic: request.diagnostic,
+        id: `${intent.identity.work}_p${intent.identity.page}`,
+        noReply: request.noReply,
+        blobURL: request.blobURL,
+      },
+    }
+    const reserved = await this.journal.reserve(row)
+    if (!reserved.created) return reserved.row
+    this.creating.add(row.copy)
+    try {
+      await this.journal.update(row.copy, (current) => {
+        requireCustody(current.state === 'reserved', 'copy already started')
+        return { ...current, state: 'creating' }
+      })
+      // 即使随机标记碰撞也绝不覆写；意外后缀会由核对路径保留为未解决副本。
+      const downloadId = await browser.downloads.download({
+        url: row.owner.blobURL,
+        filename: copyPath(intent),
+        conflictAction: 'uniquify',
+        saveAs: false,
+      })
+      return await this.journal.update(row.copy, (current) => {
+        requireCustody(current.state === 'creating', 'creation state changed')
+        return { ...current, state: 'saving', downloadId }
+      })
+    } catch (error) {
+      // 失败回复不能证明浏览器没有执行保存。即使本次持久化失败，creating 意图仍在。
+      await this.journal.update(row.copy, (current) => {
+        requireCustody(
+          current.state === 'creating' || current.state === 'reserved',
+          'creation state changed'
+        )
+        return {
+          ...current,
+          state: 'unresolved',
+          reason: 'create-unacknowledged',
+        }
+      })
+      throw error
+    } finally {
+      this.creating.delete(row.copy)
+    }
+  }
+
+  /** 已有监督器触发的只读浏览器核对；不会发起 GET、保存、恢复或删除。 */
+  private async reconcile(
+    request: Record<string, unknown>,
+    sender: browser.Runtime.MessageSender
+  ) {
+    const row = this.bound(await this.row(request), request, sender)
+    if (row.state === 'acknowledged' || this.creating.has(row.copy)) return row
+    if (row.reason === 'ambiguous' || row.reason === 'wrong-file') return row
+    const path = copyPath(row.intent)
+    const items = await browser.downloads.search(
+      row.downloadId === undefined
+        ? {
+            filenameRegex: `[/\\\\]ppbd-custody-v1[/\\\\]${row.copy}[/\\\\]`,
+            limit: 2,
+          }
+        : { id: row.downloadId, limit: 2 }
+    )
+    const item = items.length === 1 ? items[0] : undefined
+    let reason: CustodyRow['reason']
+    if (items.length > 1) reason = 'ambiguous'
+    else if (!item || (item.state === 'complete' && !item.exists))
+      reason = 'missing'
+    else if (
+      !item.filename.replace(/\\/g, '/').endsWith('/' + path) ||
+      (row.downloadId !== undefined && item.id !== row.downloadId)
+    )
+      reason = 'wrong-file'
+    else if (item.state === 'interrupted') reason = 'interrupted'
+    else if (
+      item.state === 'complete' &&
+      (item.bytesReceived !== row.intent.identity.bytes ||
+        item.totalBytes !== row.intent.identity.bytes)
+    )
+      reason = 'wrong-file'
+    return this.journal.update(row.copy, (current) => {
+      this.bound(current, request, sender)
+      // 异步查询不能清除期间提交的确认、身份冲突或歧义。
+      if (
+        current.state === 'acknowledged' ||
+        current.reason === 'ambiguous' ||
+        current.reason === 'wrong-file'
+      )
+        return current
+      if (reason) return { ...current, state: 'unresolved', reason }
+      requireCustody(
+        item && (item.state === 'complete' || item.state === 'in_progress'),
+        'unknown browser state'
+      )
+      const next: CustodyRow = {
+        ...current,
+        state: item.state === 'complete' ? 'complete' : 'saving',
+        downloadId: item.id,
+      }
+      delete next.reason
+      return next
+    })
+  }
+
+  /** 仅在主机完成文件封存后提交确认；发送失败保留记录供同一文档重投结果。 */
+  private async acknowledge(
+    request: Record<string, unknown>,
+    sender: browser.Runtime.MessageSender
+  ) {
+    requireCustody(isHex(request.readyDigest), 'missing host handoff digest')
+    const readyDigest = request.readyDigest
+    const row = this.bound(await this.row(request), request, sender)
+    const committed = await this.journal.update(row.copy, (current) => {
+      this.bound(current, request, sender)
+      requireCustody(
+        current.state === 'complete' || current.state === 'acknowledged',
+        'browser save incomplete'
+      )
+      requireCustody(
+        current.readyDigest === undefined ||
+          current.readyDigest === readyDigest,
+        'handoff changed'
+      )
+      return { ...current, state: 'acknowledged', readyDigest }
+    })
+    // 不复用旧的 onChanged 成功分支：浏览器完成只证明需要主机检查。
+    // 提交期间页面可能已替换；浏览器必须只把确认交给原始顶层文档。
+    const target = {
+      frameId: 0,
+      documentId: committed.owner.browserDocument,
+    }
+    await browser.tabs.sendMessage(
+      committed.owner.tab,
+      {
+        msg: 'ppbd_custody_handoff',
+        copy: committed.copy,
+        intentDigest: committed.intentDigest,
+        readyDigest: committed.readyDigest,
+        document: committed.owner.document,
+        diagnostic: committed.owner.diagnostic,
+        noReply: committed.owner.noReply,
+        browserDownloadId: committed.downloadId,
+      },
+      target
+    )
+    return committed
+  }
+
+  /** 私有监督通道。没有匹配消息时不打开数据库或改变传统下载行为。 */
+  handle(
+    message: unknown,
+    sender: browser.Runtime.MessageSender
+  ): Promise<unknown> | undefined {
+    if (!message || typeof message !== 'object') return undefined
+    const request = message as Record<string, unknown>
+    if (
+      typeof request.msg !== 'string' ||
+      !request.msg.startsWith('ppbd_custody_')
+    )
+      return undefined
+    return (async () => {
+      this.sender(sender)
+      if (request.msg === 'ppbd_custody_save') return this.save(request, sender)
+      if (request.msg === 'ppbd_custody_reconcile')
+        return this.reconcile(request, sender)
+      if (request.msg === 'ppbd_custody_acknowledge')
+        return this.acknowledge(request, sender)
+      if (request.msg === 'ppbd_custody_read')
+        return this.bound(await this.row(request), request, sender)
+      if (request.msg === 'ppbd_custody_inspect') {
+        requireCustody(
+          request.after === undefined || typeof request.after === 'string',
+          'invalid cursor'
+        )
+        return this.journal.page(request.after)
+      }
+      throw new Error('Local custody: unsupported operation')
+    })()
+  }
+}
+
+/** 不主动轮询或启动下载，生命周期仍由既有主机监督器负责。 */
+export const custodyWorker = new CustodyWorker()
