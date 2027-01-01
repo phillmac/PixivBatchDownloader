@@ -43,8 +43,13 @@ function harness() {
     sleeps: [],
     stored: { batchNo: {}, idList: {} },
     states: { busy: true, downloading: true },
-    store: { result: [{ id: 'work', type: 2, index: 0 }] },
-    settings: { imageSize: 'original', ugoiraSaveAsWebP: true },
+    store: { result: [{ id: 'work', type: 2, index: 0 }], resultMeta: [] },
+    settings: {
+      imageSize: 'original',
+      ugoiraSaveAsWebP: true,
+      saveMetaType2: true,
+      saveMetaFormatJSON: true,
+    },
     now: 0,
   }
   let timerId = 0
@@ -136,7 +141,15 @@ function harness() {
   h.dependencies = {
     'webextension-polyfill': h.browser,
     '../EVT': { EVT: h.EVT },
-    '../Log': { log: { error: noop, warning: noop, log: noop } },
+    '../Log': {
+      log: {
+        error: noop,
+        warning: noop,
+        log: noop,
+        success: noop,
+        persistentRefresh: noop,
+      },
+    },
     '../Language': { lang: { transl: (value) => value } },
     '../FileName': { fileName: { createFileName: () => 'work.zip' } },
     '../ConvertUgoira/ConvertUgoira': {
@@ -152,11 +165,37 @@ function harness() {
         setProgress: noop,
         setProgressThrottle: noop,
         errorColor: noop,
+        setTotalProgress: noop,
       },
     },
     '../filter/Filter': {},
     './DownloadRecord': {
-      downloadRecord: { checkDeduplication: () => new Promise(noop) },
+      downloadRecord: {
+        checkDeduplication: () => new Promise(noop),
+        async commitResult() {
+          await h.historyCommit?.()
+        },
+      },
+    },
+    './SaveWorkMeta': {
+      saveWorkMeta: {
+        async saveFor() {
+          await h.metaCommit?.()
+        },
+      },
+    },
+    './SaveWorkDescription': {
+      saveWorkDescription: {
+        async saveFor() {
+          await h.descriptionCommit?.()
+        },
+      },
+    },
+    './AutomationCommandBindings': {
+      getAutomationQueueIdentity: () => h.queueIdentity || 'original-queue',
+      getAutomationCommandBindings: () => ({
+        token: h.runIdentity || 'original-run',
+      }),
     },
     '../setting/Settings': { settings: h.settings },
     './MakeSingleNovelFile': {},
@@ -177,6 +216,7 @@ function harness() {
     window,
     Date,
     TextEncoder,
+    structuredClone,
     Blob,
     AbortController,
     URL: {
@@ -238,6 +278,8 @@ function controller(h) {
     './AssetAttemptEvidence': { assetAttemptEvidence: h.evidence },
     './DownloadStates': { downloadStates: h.downloadStates },
     '../download/Download': { Download: h.Download },
+    './DownloadCompletion': h.load('download/DownloadCompletion.ts'),
+    './AssetVersion': h.load('download/AssetVersion.ts'),
   }
   vm.runInContext(
     `(function(require, exports) {${
@@ -252,10 +294,21 @@ function controller(h) {
     h.context
   )((name) => dependencies[name] || {}, exports)
   const ctl = Object.create(exports.Controller.prototype)
+  h.nativeSetDownloaded = exports.Controller.prototype.setDownloaded
   Object.assign(ctl, {
     taskBatch: 25,
     activeCount: 1,
-    taskList: { work: { index: 0, progressBarIndex: 0 } },
+    taskList: {
+      work: {
+        index: 0,
+        progressBarIndex: 0,
+        queueIdentity: h.queueIdentity || 'original-queue',
+        versionDigest: h
+          .load('download/AssetVersion.ts')
+          .assetVersionKey(h.store.result[0]),
+        run: 'original-run',
+      },
+    },
     pause: false,
     stop: false,
     downloaded: 0,
@@ -405,6 +458,7 @@ for (const conversion of ['failure', 'success', 'no-conversion']) {
     if (conversion !== 'failure') {
       assert.equal(h.active(id).stage, 'browser-save-message-resolved')
       h.pageListener(pageResult(id))
+      await flush()
       assert.equal(h.downloadStates.states[0], 1)
       assert.equal(h.stages(id).at(-1), 'page-download-complete')
     }
@@ -538,6 +592,60 @@ function worker(h) {
   ).downloadWorkerDiagnostics
   h.load('serviceWorker/background.ts')
   h.workerListener = h.runtimeListeners.at(-1)
+}
+
+for (const outcome of ['accepted', 'rejected']) {
+  test(
+    'actual auxiliary worker submission remains pending until browser ' +
+      outcome,
+    async () => {
+      const h = harness()
+      worker(h)
+      const gate = deferred()
+      let settled = false
+      h.browser.downloads.download = (options) => {
+        h.nativeDownloads.push(options)
+        return gate.promise
+      }
+      // 将真实 SendDownload 的消息交给真实 worker，不伪造成功回执。
+      h.browser.runtime.sendMessage = (message) =>
+        h.workerListener(message, { tab: { id: 7 } })
+      const { SendDownload } = h.load('download/SendDownload.ts')
+      const pending = SendDownload.noReply(
+        new Blob(['sidecar']),
+        'sidecar.txt',
+        'downloadsAPI'
+      )
+      pending.then(
+        () => {
+          settled = true
+        },
+        () => {
+          settled = true
+        }
+      )
+      const rejected =
+        outcome === 'rejected'
+          ? assert.rejects(pending, /browser refused/)
+          : undefined
+      await flush()
+      assert.equal(h.nativeDownloads.length, 1)
+      assert.equal(settled, false)
+      if (outcome === 'accepted') {
+        gate.resolve(1)
+        await pending
+        assert.equal(h.deliveries.length, 0)
+        await h.onChanged({ id: 1, state: { current: 'complete' } })
+        assert.equal(h.deliveries.length, 0)
+        assert.ok(h.revoked.includes('blob:prepared'))
+      } else {
+        gate.reject(new Error('browser refused'))
+        await rejected
+      }
+      assert.equal(settled, true)
+      assert.equal(h.nativeDownloads.length, 1)
+    }
+  )
 }
 
 for (const native of ['complete', 'error', 'simulated']) {
@@ -708,7 +816,7 @@ test('known missing version advances without fetching or claiming a successful s
   assert.equal(fetched, 1)
 })
 
-test('terminal tasks release their slots and stale deliveries cannot advance a replacement', () => {
+test('terminal tasks release their slots and stale deliveries cannot advance a replacement', async () => {
   const h = harness()
   const ctl = controller(h)
   ctl.taskList.work.diagnosticId = 'owned'
@@ -716,6 +824,7 @@ test('terminal tasks release their slots and stale deliveries cannot advance a r
   assert.equal(h.downloadStates.downloadedCount(), 0)
   h.pageListener(pageResult('owned'))
   h.pageListener(pageResult('owned'))
+  await flush()
   assert.equal(h.downloadStates.downloadedCount(), 1)
   assert.equal(ctl.activeCount, 0)
   assert.equal(Object.keys(ctl.taskList).length, 0)
@@ -1403,11 +1512,14 @@ for (const outcome of ['commit', 'abort']) {
         'https://i.pximg.net/img-original/img/2026/12/31/00/00/00/123_p0.jpg',
     })
     await task.download(arg)
-    h.EVT.fire('downloadSuccess', { id: arg.id, diagnosticId: id })
+    const commit = history.commitResult(h.store.findResult(), id)
+    const committed =
+      outcome === 'commit' ? commit : assert.rejects(commit, /abort/)
     await flush()
     assert.equal(h.evidence.packet(id).stages['history-committed'], undefined)
     assert.equal(history.writesSettled, false)
     tx[outcome === 'commit' ? 'oncomplete' : 'onabort']()
+    await committed
     await flush()
     const record = h.evidence.packet(id)
     assert.ok(
@@ -1502,3 +1614,271 @@ test('corrupt persisted fields and counters cannot be silently normalized during
     assert.equal(JSON.stringify(h.stored), before)
   }
 })
+
+test('native final position waits for metadata, description and history in order', async () => {
+  const h = harness(),
+    ctl = controller(h)
+  const meta = deferred(),
+    description = deferred(),
+    history = deferred()
+  const reached = []
+  h.metaCommit = async () => {
+    reached.push('meta')
+    await meta.promise
+  }
+  h.descriptionCommit = async () => {
+    reached.push('description')
+    await description.promise
+  }
+  h.historyCommit = async () => {
+    reached.push('history')
+    await history.promise
+  }
+  h.pageListener(pageResult('owned'))
+  h.pageListener(pageResult('owned'))
+  await flush()
+  assert.deepEqual(reached, ['meta'])
+  assert.equal(h.downloadStates.states[0], 0)
+  assert.equal(ctl.activeCount, 1)
+  meta.resolve()
+  await flush()
+  assert.deepEqual(reached, ['meta', 'description'])
+  assert.equal(h.downloadStates.states[0], 0)
+  description.resolve()
+  await flush()
+  assert.deepEqual(reached, ['meta', 'description', 'history'])
+  assert.equal(h.downloadStates.states[0], 0)
+  assert.equal(h.events.filter((e) => e.name === 'downloadSuccess').length, 0)
+  history.resolve()
+  await flush()
+  assert.equal(h.downloadStates.states[0], 1)
+  assert.equal(ctl.activeCount, 0)
+  assert.equal(h.events.filter((e) => e.name === 'downloadSuccess').length, 1)
+})
+
+for (const stage of ['meta', 'description', 'history']) {
+  test(
+    'failed completion keeps position and pauses without repeat: ' + stage,
+    async () => {
+      const h = harness(),
+        ctl = controller(h)
+      let calls = 0
+      h[stage + 'Commit'] = async () => {
+        calls++
+        throw new Error('failed persistence')
+      }
+      h.pageListener(pageResult('owned'))
+      await flush()
+      assert.equal(h.downloadStates.states[0], 0)
+      assert.equal(ctl.activeCount, 1)
+      assert.equal(ctl.taskList.work.completion, 'failed')
+      assert.equal(ctl.pauseReason, 'native-completion-failed')
+      assert.equal(
+        h.events.some((e) => e.name === 'downloadSuccess'),
+        false
+      )
+      h.pageListener(pageResult('owned'))
+      await flush()
+      assert.equal(calls, 1)
+    }
+  )
+}
+
+for (const drift of ['version', 'queue', 'task', 'bitmap', 'stop']) {
+  test('completion cannot advance changed ownership: ' + drift, async () => {
+    const h = harness(),
+      ctl = controller(h),
+      gate = deferred()
+    let histories = 0
+    h.metaCommit = () => gate.promise
+    h.historyCommit = async () => {
+      histories++
+    }
+    h.pageListener(pageResult('owned'))
+    await flush()
+    if (drift === 'version') h.store.result[0].original = 'different-version'
+    if (drift === 'queue') h.queueIdentity = 'replacement-same-count'
+    if (drift === 'task') ctl.taskList.work = { ...ctl.taskList.work }
+    if (drift === 'bitmap') h.downloadStates.setState(0, -1)
+    if (drift === 'stop') ctl.stop = true
+    gate.resolve()
+    await flush()
+    assert.notEqual(h.downloadStates.states[0], 1)
+    assert.equal(histories, 0)
+    assert.equal(
+      h.events.some((e) => e.name === 'downloadSuccess'),
+      false
+    )
+  })
+}
+
+test('final native cleanup event cannot run before history settlement', async () => {
+  const h = harness(),
+    ctl = controller(h),
+    history = deferred()
+  let cleanup = false,
+    resets = 0
+  ctl.setDownloaded = h.nativeSetDownloaded.bind(ctl)
+  ctl.reset = () => {
+    resets++
+  }
+  h.listeners.set('downloadComplete', [
+    () => {
+      cleanup = true
+    },
+  ])
+  h.historyCommit = () => history.promise
+  h.pageListener(pageResult('owned'))
+  await flush()
+  assert.equal(h.downloadStates.states[0], 0)
+  assert.equal(resets, 0)
+  assert.equal(cleanup, false)
+  history.resolve()
+  await flush()
+  assert.equal(h.downloadStates.states[0], 1)
+  assert.equal(resets, 1)
+  assert.equal(cleanup, false)
+  for (const timer of h.timers.values()) if (timer.ms === 0) timer.fn()
+  assert.equal(cleanup, true)
+})
+
+for (const conflict of ['skip', 'save-error']) {
+  test(
+    'contradictory terminal result cannot bypass pending settlement: ' +
+      conflict,
+    async () => {
+      const h = harness(),
+        ctl = controller(h),
+        gate = deferred()
+      ctl.taskList.work.diagnosticId = 'owned'
+      h.metaCommit = () => gate.promise
+      h.pageListener(pageResult('owned'))
+      await flush()
+      if (conflict === 'skip')
+        h.EVT.fire('skipDownload', {
+          id: 'work',
+          diagnosticId: 'owned',
+          reason: 'duplicate',
+        })
+      else h.pageListener(pageResult('owned', 'download_err', 'USER_CANCELED'))
+      assert.equal(h.downloadStates.states[0], 0)
+      assert.equal(ctl.taskList.work.completion, 'failed')
+      gate.resolve()
+      await flush()
+      assert.equal(h.downloadStates.states[0], 0)
+      assert.equal(
+        h.events.some((e) => e.name === 'downloadSuccess'),
+        false
+      )
+      assert.equal(ctl.activeCount, 1)
+    }
+  )
+}
+
+for (const drift of ['version', 'queue']) {
+  test(
+    'save result cannot claim identity changed before delivery: ' + drift,
+    async () => {
+      const h = harness(),
+        ctl = controller(h)
+      let sidecars = 0
+      h.metaCommit = async () => {
+        sidecars++
+      }
+      if (drift === 'version')
+        h.store.result[0].original = 'replacement-version'
+      else h.queueIdentity = 'same-count-replacement'
+      h.pageListener(pageResult('owned'))
+      await flush()
+      assert.equal(sidecars, 0)
+      assert.equal(h.downloadStates.states[0], 0)
+      assert.equal(ctl.pauseReason, 'native-completion-failed')
+    }
+  )
+}
+
+test('late settlement failure cannot pause a replacement run', async () => {
+  const h = harness(),
+    ctl = controller(h)
+  const old = deferred(),
+    replacement = deferred()
+  ctl.taskList.work.diagnosticId = 'old'
+  h.metaCommit = () => old.promise
+  h.pageListener(pageResult('old'))
+  await flush()
+  const task = { ...ctl.taskList.work, diagnosticId: 'new', run: 'new-run' }
+  delete task.completion
+  ctl.taskList.work = task
+  h.metaCommit = async () => {}
+  h.historyCommit = () => replacement.promise
+  h.pageListener(pageResult('new'))
+  await flush()
+  old.reject(new Error('old submission failed'))
+  await flush()
+  assert.equal(ctl.pause, false)
+  assert.equal(task.completion, 'pending')
+  assert.equal(h.downloadStates.states[0], 0)
+  replacement.resolve()
+  await flush()
+  assert.equal(ctl.pause, false)
+  assert.equal(h.downloadStates.states[0], 1)
+})
+
+for (const [original, expected] of [
+  [
+    'https://i.pximg.net/img-original/img/2026/12/31/00/00/00/123_p0.jpg',
+    '2026/12/31/00/00/00',
+  ],
+  [
+    'https://i.pximg.net/imgaz/upload/20170808/670930758.jpg',
+    'imgaz/upload/20170808',
+  ],
+  [
+    'https://i.pximg.net/imgaz/upload/20170809/670930758.jpg',
+    'imgaz/upload/20170809',
+  ],
+  ['https://example.invalid/unversioned.jpg', null],
+]) {
+  test(
+    'mandatory history commit retains supported version: ' +
+      (expected || 'reject unknown'),
+    async () => {
+      const h = harness(),
+        saved = []
+      h.dependencies['../utils/IndexedDB'] = {
+        IndexedDB: class {
+          async open() {
+            this.db = {
+              transaction(name, mode, options) {
+                assert.equal(options.durability, 'strict')
+                const tx = {
+                  objectStore: () => ({ put: (record) => saved.push(record) }),
+                }
+                queueMicrotask(() => tx.oncomplete())
+                return tx
+              },
+            }
+          }
+        },
+      }
+      h.dependencies['./DownloadRecordManager'] = {
+        DownloadRecordManager: class {},
+      }
+      const history = h.load('download/DownloadRecord.ts').downloadRecord
+      const result = { id: '123_p0', type: 0, original }
+      if (expected === null) {
+        await assert.rejects(
+          history.commitResult(result),
+          /Unsupported image history version/
+        )
+        assert.equal(saved.length, 0)
+        assert.equal(history.writesSettled, false)
+      } else {
+        await history.commitResult(result)
+        assert.equal(saved.length, 1)
+        assert.equal(saved[0].d, expected)
+        assert.equal(history.writesSettled, true)
+      }
+    }
+  )
+}

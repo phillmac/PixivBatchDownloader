@@ -719,7 +719,9 @@ browser.runtime.onMessage.addListener(async function (
     msg.msg === 'save_novel_series_file'
   ) {
     const _url = await getFileURL(msg)
-    browser.downloads
+    // 返回浏览器保存提交的实际结果；拒绝必须传回原生完成屏障。
+    // 此处仍不声称文件已完成或取得主机封存。
+    await browser.downloads
       .download({
         url: _url,
         filename: msg.fileName,

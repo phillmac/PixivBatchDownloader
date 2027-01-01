@@ -1,12 +1,11 @@
 import { EVT } from '../EVT'
-import { store } from '../store/Store'
-import { DonwloadSuccessData, SendToBackEndData } from './DownloadType'
 import { fileName } from '../FileName'
 import { Result } from '../store/StoreType'
 import { settings } from '../setting/Settings'
 import { Utils } from '../utils/Utils'
 import { Tools } from '../Tools'
 import { SendDownload } from './SendDownload'
+import { workSidecarKey } from './WorkSidecarSource'
 
 // 为每个作品创建一个单独的文件，保存这个作品的元数据
 class SaveWorkMeta {
@@ -16,22 +15,24 @@ class SaveWorkMeta {
 
   // 已经保存了元数据的作品的 id
   // 一个作品里可能有多张图片，所以可能触发多次下载完成事件。这里保存作品 id 来避免重复保存元数据文件
-  private savedIds: number[] = []
+  /** 仅在当前队列保留已提交的作品版本；多个页面共享同一副产物。 */
+  private savedIds = new Set<string>()
+  /** 同一作品的并发页面等待同一个保存承诺，不启动第二份副产物。 */
+  private pending = new Map<string, Promise<boolean | void>>()
 
   private readonly CRLF = '\n' // txt 文件中使用的换行符
 
+  /** 原生运行完成或重新开始时释放版本缓存；旧承诺仍检查原槽位所有权。 */
   private bindEvents() {
-    // 当有作品文件下载成功时，保存其元数据
-    window.addEventListener(EVT.list.downloadSuccess, (ev: CustomEventInit) => {
-      const successData = ev.detail.data as DonwloadSuccessData
-      this.saveMeta(Number.parseInt(successData.id))
-    })
-
     // 当开始新的抓取，以及下载完毕时，清空保存的 id 列表
-    const resetIdsEvt = [EVT.list.crawlStart, EVT.list.downloadComplete]
+    const resetIdsEvt = [
+      EVT.list.crawlStart,
+      EVT.list.downloadStart,
+      EVT.list.downloadComplete,
+    ]
     resetIdsEvt.forEach((evt) => {
       window.addEventListener(evt, () => {
-        this.savedIds = []
+        this.savedIds.clear()
       })
     })
   }
@@ -67,7 +68,27 @@ class SaveWorkMeta {
     }
   }
 
-  private async saveMeta(id: number) {
+  /** 原生控制器等待副产物提交；失败不登记完成，后续恢复保留明确的未完成位置。 */
+  public async saveFor(data: Result, check: () => void, run = '') {
+    check()
+    const key = JSON.stringify([run, workSidecarKey(data)])
+    if (this.savedIds.has(key)) return
+    let pending = this.pending.get(key)
+    if (!pending) {
+      pending = this.saveMeta(data, check)
+      this.pending.set(key, pending)
+    }
+    try {
+      const submitted = await pending
+      check()
+      if (submitted) this.savedIds.add(key)
+    } finally {
+      if (this.pending.get(key) === pending) this.pending.delete(key)
+    }
+  }
+
+  /** 使用完成屏障固定的作品级快照，不随页面完成顺序或后续队列替换改变。 */
+  private async saveMeta(data: Result, check: () => void) {
     // 如果所有类型的作品都不需要保存元数据
     if (
       !settings.saveMetaType0 &&
@@ -82,23 +103,9 @@ class SaveWorkMeta {
       return
     }
 
-    if (this.savedIds.includes(id)) {
-      return
-    }
-
-    // 查找这个作品的数据
-    const dataSource =
-      store.resultMeta.length > 0 ? store.resultMeta : store.result
-    const data = dataSource.find((val) => val.idNum === id)
-    if (data === undefined) {
-      console.error(`Not find ${id} in result`)
-      return
-    }
-
     if (this.checkNeedSave(data.type) === false) {
       return
     }
-    this.savedIds.push(id)
 
     // 生成文件名
     // 元数据文件需要和它对应的图片/小说文件的路径相同，文件名相似，这样它们才能在资源管理器里排在一起，便于查看
@@ -117,11 +124,13 @@ class SaveWorkMeta {
     // 拼接出元数据文件的文件名，不包含后缀名
     const metaFileName = `${part1}-meta`
 
-    this.saveTXT(data, metaFileName)
-    this.saveJSON(data, metaFileName)
+    await this.saveTXT(data, metaFileName, check)
+    await this.saveJSON(data, metaFileName, check)
+    return true
   }
 
-  private async saveTXT(data: Result, metaFileName: string) {
+  /** 等待当前格式提交，并把失败传回原生完成屏障。 */
+  private async saveTXT(data: Result, metaFileName: string, check: () => void) {
     if (!settings.saveMetaFormatTXT) {
       return
     }
@@ -166,26 +175,36 @@ class SaveWorkMeta {
     const blob = new Blob(fileContent, {
       type: 'text/plain',
     })
-    SendDownload.noReply(
+    await SendDownload.noReply(
       blob,
       metaFileName + '.txt',
-      Tools.chooseDownloadMethod(!settings.rememberTheLastSaveLocation)
+      Tools.chooseDownloadMethod(!settings.rememberTheLastSaveLocation),
+      undefined,
+      check
     )
   }
 
-  private async saveJSON(data: Result, metaFileName: string) {
+  /** 等待当前格式提交，并把失败传回原生完成屏障。 */
+  private async saveJSON(
+    data: Result,
+    metaFileName: string,
+    check: () => void
+  ) {
     if (!settings.saveMetaFormatJSON) {
       return
     }
 
     // 保存文件
     const blob = Utils.json2Blob(data)
-    SendDownload.noReply(
+    await SendDownload.noReply(
       blob,
       metaFileName + '.json',
-      Tools.chooseDownloadMethod(!settings.rememberTheLastSaveLocation)
+      Tools.chooseDownloadMethod(!settings.rememberTheLastSaveLocation),
+      undefined,
+      check
     )
   }
 }
 
-new SaveWorkMeta()
+/** 由原生完成屏障调用；其余抓取事件仍使用同一实例。 */
+export const saveWorkMeta = new SaveWorkMeta()
