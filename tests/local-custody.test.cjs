@@ -1817,6 +1817,57 @@ test('absent or malformed browser document tokens fail before reserving or savin
   }
 })
 
+test('owner read uses the actual browser sender without opening custody or changing its recovery fence', async () => {
+  const h = harness()
+  h.storageError = true
+  h.recovery = { retained: true }
+  const request = { msg: 'ppbd_custody_owner', document: '123-456:0' }
+  const first = await h.send(request, {
+    ...h.sender,
+    url: 'https://www.pixiv.net/en/',
+  })
+  assert.deepEqual(structuredClone(first), {
+    tab: h.sender.tab.id,
+    browserDocument: h.sender.documentId,
+    document: request.document,
+  })
+  h.restart()
+  const replacement = {
+    ...h.sender,
+    url: 'https://www.pixiv.net/en/',
+    documentId: 'a'.repeat(32),
+  }
+  const next = await h.send(request, replacement)
+  assert.equal(next.browserDocument, replacement.documentId)
+  assert.equal(h.calls.length, 0)
+  assert.equal(h.messages.length, 0)
+  assert.equal(h.writes, 0)
+  assert.deepEqual(h.recovery, { retained: true })
+})
+
+test('owner reads reject foreign pages, frames, missing document identity and supplied owner fields', async () => {
+  const h = harness()
+  const sender = { ...h.sender, url: 'https://www.pixiv.net/en/' }
+  const request = { msg: 'ppbd_custody_owner', document: '123:0' }
+  for (const change of [
+    { url: 'https://www.pixiv.net/en/?other' },
+    { frameId: 1 },
+    { documentId: undefined },
+    { tab: { id: -1 } },
+  ])
+    await assert.rejects(h.send(request, { ...sender, ...change }))
+  for (const change of [
+    { document: '' },
+    { document: 'foreign' },
+    { tab: 1 },
+    { browserDocument: 'b'.repeat(32) },
+  ])
+    await assert.rejects(h.send({ ...request, ...change }, sender))
+  assert.equal(h.calls.length, 0)
+  assert.equal(h.messages.length, 0)
+  assert.equal(h.writes, 0)
+})
+
 test('actual worker commits intent before one save; completion awaits durable host acknowledgement', async () => {
   const h = harness(),
     request = h.request()

@@ -15,7 +15,10 @@ import {
 } from '../download/CustodyProtocol'
 import { CustodyRow, handoffRecord, hasLocalHandoff } from './CustodyJournal'
 import { QueueOutcomeJournal } from './QueueOutcomeJournal'
-import { OutcomeReason } from '../download/QueueOutcomeProtocol'
+import {
+  OutcomeReason,
+  validateOutcomeOwner,
+} from '../download/QueueOutcomeProtocol'
 import {
   CustodyRecovery,
   custodyRecoveryKey,
@@ -540,6 +543,18 @@ export class CustodyWorker {
     return (async () => {
       if (request.msg === 'ppbd_custody_recover')
         return this.recover(request, sender)
+      // 认领之前读取浏览器提供的实际身份；不打开数据库或改变恢复栅栏。
+      if (request.msg === 'ppbd_custody_owner') {
+        requireCustody(
+          Object.keys(request).sort().join(',') === 'document,msg' &&
+            sender.url === 'https://www.pixiv.net/en/',
+          'invalid owner read'
+        )
+        return validateOutcomeOwner({
+          ...this.sender(sender),
+          document: request.document,
+        })
+      }
       await this.guardRecovery(request, sender)
       const documentOwner = this.sender(sender)
       const owner = { ...documentOwner, document: request.document }
