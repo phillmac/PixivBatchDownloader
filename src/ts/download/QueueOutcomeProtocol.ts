@@ -47,6 +47,7 @@ export type OutcomeReason =
   | '500'
   | 'browser-save-failed'
   | 'download-failed'
+  | 'storage-deferred'
   | 'recovered-interruption'
   | 'user-cancelled'
 
@@ -229,6 +230,7 @@ export function outcomeStatus(reason: OutcomeReason): OutcomeStatus {
       '500',
       'browser-save-failed',
       'download-failed',
+      'storage-deferred',
       'recovered-interruption',
     ].includes(reason),
     'unknown outcome reason'

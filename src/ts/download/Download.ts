@@ -1,5 +1,6 @@
 import { assetRequestMetrics } from './AssetRequestMetrics'
 import { assetAttemptEvidence } from './AssetAttemptEvidence'
+import { CapacityUnavailable } from './CustodyCapacityProtocol'
 import browser from 'webextension-polyfill'
 
 declare const JSZip: any
@@ -141,6 +142,15 @@ class Download {
       try {
         await arg.outcome.begin(this.diagnosticId)
       } catch (error) {
+        if (error instanceof CapacityUnavailable) {
+          if (this.isCurrent?.() !== false)
+            EVT.fire('requestPauseDownload', {
+              reason: 'storage-budget',
+              id: arg.id,
+              diagnosticId: this.diagnosticId,
+            })
+          return
+        }
         console.error('原生尝试意图未确认，暂停并保留队列', error)
         if (this.isCurrent?.() !== false)
           EVT.fire('requestPauseDownload', { reason: 'native-outcome-failed' })

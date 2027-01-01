@@ -32,6 +32,10 @@ import {
 import { outcomeLimits } from './QueueOutcomeProtocol'
 import type { CopyIdentity } from './CustodyProtocol'
 import { exportCustody } from './ExportCustody'
+import {
+  CapacityUnavailable,
+  capacityReservation,
+} from './CustodyCapacityProtocol'
 
 /** 一个显式启用的原生队列；只保存标量，不为每个结果保留元数据副本。 */
 interface NativeOutcomeQueue {
@@ -78,6 +82,46 @@ export class NativeOutcomeAttempt {
   private pendingCopies = 0
   /** 保存前绑定首次诊断号；它只是关联键，不作为下载成功依据。 */
   private diagnostic?: string
+
+  /** GET 前读取已提交预算，共享现有只读超时/重试上限，不重发 begin。 */
+  private async requireCapacity() {
+    for (let attempt = 0; ; attempt++) {
+      let timer: number | undefined
+      try {
+        requireCustody(this.current(), 'native capacity owner changed')
+        const value = await Promise.race([
+          browser.runtime.sendMessage({
+            msg: 'ppbd_custody_attempt_capacity',
+            attempt: this.attempt,
+            document: this.document,
+          }),
+          new Promise<never>((_, reject) => {
+            timer = window.setTimeout(
+              () => reject(new Error('Local custody read timed out')),
+              custodyProducerBudget.readMs
+            )
+          }),
+        ])
+        const reservation = capacityReservation(value)
+        requireCustody(
+          this.current() &&
+            reservation.attempt === this.attempt &&
+            !reservation.ended,
+          'native capacity acknowledgement changed'
+        )
+        if (!reservation.granted) throw new CapacityUnavailable()
+        return
+      } catch (error) {
+        if (
+          !transientRead(error) ||
+          attempt >= custodyProducerBudget.transientReads
+        )
+          throw error
+      } finally {
+        window.clearTimeout(timer)
+      }
+    }
+  }
 
   /** 只捕获必要身份，回调指向控制器已有的槽位检查。 */
   constructor(
@@ -135,7 +179,10 @@ export class NativeOutcomeAttempt {
         return row
       })
     }
-    return this.begun
+    return this.begun.then(async (row) => {
+      await this.requireCapacity()
+      return row
+    })
   }
 
   /** 原图与副产物都等待本地封存；每次实际保存使用新的隔离副本。 */

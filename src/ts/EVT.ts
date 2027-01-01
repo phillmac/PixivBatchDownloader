@@ -308,6 +308,15 @@ class EVENT {
 
   // 对于需要携带数据的事件进行重载
 
+  /** 资源拒绝必须关联当前原生槽位，控制器先结算再暂停。 */
+  public fire(
+    type: 'requestPauseDownload',
+    data: {
+      reason: 'storage-budget'
+      id: string
+      diagnosticId: string
+    }
+  ): void
   public fire(type: 'requestPauseDownload', data: { reason: string }): void
 
   public fire(
