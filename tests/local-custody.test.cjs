@@ -467,6 +467,42 @@ test('retirement with a lost command reply recovers by reads after document repl
   fresh.db.db.close()
 })
 
+test('a completed native task adopts retirement without reopening producers after replacement', async () => {
+  const { h, f, sealed, operation } = await completedNativeFixture()
+  const data = JSON.stringify(await f.db.get('taskData', 1010))
+  const calls = h.calls.length
+  f.db.db.close()
+  h.restart()
+  const fresh = h.newDocument(2)
+  await fresh.initialize()
+  fresh.loseReply = 'ppbd_custody_boundary_adopt'
+  const adopted = await fresh.run({
+    command: 'adopt',
+    boundary: operation.boundary,
+    digest: operation.digest,
+  })
+  assert.equal(adopted.state, 'sealed')
+  assert.equal(adopted.boundary.owner.document, sealed.boundary.owner.document)
+  assert.equal(adopted.boundary.adopted.document, fresh.document)
+  assert.equal(fresh.native.ready(), false)
+  assert.equal(fresh.exports.snapshot().held, true)
+  assert.equal(fresh.resume.lifecycleTask, h.taskId)
+  assert.throws(
+    () => fresh.native.capture(0, h.store.result[0], () => true),
+    /queue drift/
+  )
+  const retired = await fresh.run(operation)
+  assert.equal(retired.state, 'retired')
+  assert.equal(await fresh.db.get('taskMeta', 101), null)
+  assert.equal(JSON.stringify(await fresh.db.get('taskData', 1010)), data)
+  assert.equal(h.calls.length, calls)
+  assert.equal(
+    fresh.writes.filter((x) => x === 'ppbd_custody_boundary_adopt').length,
+    1
+  )
+  fresh.db.db.close()
+})
+
 test('retirement abort after request success rolls back metadata removal, receipt and generation together', async () => {
   const { f, permit, operation } = await completedNativeFixture()
   const transaction = f.db.db.transaction.bind(f.db.db)
@@ -967,14 +1003,20 @@ function harness() {
     storage: {
       local: {
         async get() {
-          return h.preparation === undefined
-            ? {}
-            : {
-                ppbdCustodyPreparationV1: {
-                  schema: 1,
-                  preparation: h.preparation,
-                },
-              }
+          if (h.storageError) throw new Error('private storage unavailable')
+          return {
+            ...(h.preparation === undefined
+              ? {}
+              : {
+                  ppbdCustodyPreparationV1: {
+                    schema: 1,
+                    preparation: h.preparation,
+                  },
+                }),
+            ...(h.recovery === undefined
+              ? {}
+              : { ppbdCustodyRecoveryV1: h.recovery }),
+          }
         },
         async set() {},
         async remove() {},
@@ -1407,8 +1449,13 @@ test('transient preparation reads recover within budget; an exhausted read canno
   for (const failures of [2, 3]) {
     const h = exportHarness(),
       read = h.browser.storage.local.get
-    let reads = 0
-    h.browser.storage.local.get = async () => {
+    let reads = 0,
+      fences = 0
+    h.browser.storage.local.get = async (keys) => {
+      if (Array.isArray(keys)) {
+        fences++
+        return read(keys)
+      }
       if (++reads <= failures)
         throw new Error(
           'The message port closed before a response was received.'
@@ -1422,6 +1469,7 @@ test('transient preparation reads recover within budget; an exhausted read canno
     else await assert.rejects(saved, /read unavailable/)
     assert.equal(h.calls.length, failures === 2 ? 1 : 0)
     assert.equal(reads, failures === 2 ? 4 : 3) // successful worker save independently rereads preparation
+    assert.equal(fences, failures === 2 ? 3 : 0) // save, reconcile and acknowledge independently check the recovery fence
   }
 })
 
@@ -2176,7 +2224,7 @@ test('canonical protocol has ASCII escaping and fixed identity fields; rejects u
 })
 
 /** 实际 worker 消息和数据库；为独立测试创建全新合成队列。 */
-async function outcomeHarness(total = 80) {
+async function outcomeHarness(total = 80, registered = true) {
   const h = harness()
   const protocol = h.load('download/QueueOutcomeProtocol.ts')
   h.queue = protocol.outcomeQueue(101, 'a'.repeat(64), total)
@@ -2185,11 +2233,12 @@ async function outcomeHarness(total = 80) {
     const { queue, position, work, page, version } = h.identity
     return { queue, position, work, page, version }
   }
-  await h.send({
-    msg: 'ppbd_custody_queue',
-    identity: h.queue,
-    document: '123-456:7',
-  })
+  if (registered)
+    await h.send({
+      msg: 'ppbd_custody_queue',
+      identity: h.queue,
+      document: '123-456:7',
+    })
   h.begin = (n = 1, changed = {}) =>
     h.send({
       msg: 'ppbd_custody_begin',
@@ -2217,8 +2266,8 @@ async function outcomeHarness(total = 80) {
 }
 
 /** 恢复只切换已封口队列所有者；离线保存仍走真实 worker 与持久事务。 */
-async function boundaryHarness(total = 3) {
-  const h = await outcomeHarness(total)
+async function boundaryHarness(total = 3, registered = true) {
+  const h = await outcomeHarness(total, registered)
   h.document = '123-456:7'
   h.boundaryId = 0
   h.boundary = () => (++h.boundaryId).toString(16).padStart(32, '0')
@@ -2289,6 +2338,380 @@ async function boundaryHarness(total = 3) {
   return h
 }
 
+/** 合成主机已经隔离旧进程的授权；测试实际 worker，不模拟其判断。 */
+function authorizeRecovery(h, bits, identity = h.queue) {
+  const source = {
+    tab: h.sender.tab.id,
+    browserDocument: h.sender.documentId,
+    document: h.document,
+  }
+  h.replaceDocument(8)
+  h.recovery = {
+    schema: 1,
+    boundary: 'f'.repeat(32),
+    preparation: h.preparation,
+    hostIntent: 'e'.repeat(64),
+    source,
+    target: {
+      tab: h.sender.tab.id,
+      browserDocument: h.sender.documentId,
+      document: h.document,
+    },
+    identity: identity || null,
+    bits,
+  }
+  h.recoveryDigest = h.protocol.custodyDigest(h.recovery)
+  h.recover = (operation, fields = {}, sender = h.sender) =>
+    h.send(
+      {
+        ...fields,
+        msg: 'ppbd_custody_recover',
+        operation,
+        recovery: h.recoveryDigest,
+        actorDocument: h.document,
+      },
+      sender
+    )
+}
+
+test('startup reads an absent registration and arms a fresh queue while retaining the recovery fence', async () => {
+  const h = await boundaryHarness(3, false)
+  authorizeRecovery(h, '000')
+  const writes = h.writes
+  assert.equal(await h.recover('queue'), null)
+  assert.equal(h.writes, writes)
+  await h.send({
+    msg: 'ppbd_custody_queue',
+    identity: h.queue,
+    document: h.document,
+  })
+  assert.equal((await h.recover('queue')).owner.document, h.document)
+  await assert.rejects(h.beginAt(0, 1), /holds/)
+  h.recovery = undefined // The host must verify absence of old copies/outcomes and activation first.
+  await h.beginAt(0, 1)
+  assert.equal(h.calls.length, 0)
+})
+
+test('startup fresh registration cannot take an existing queue from its original owner', async () => {
+  const h = await boundaryHarness()
+  authorizeRecovery(h, '000')
+  const before = await h.recover('queue')
+  await assert.rejects(
+    h.send({
+      msg: 'ppbd_custody_queue',
+      identity: h.queue,
+      document: h.document,
+    }),
+    /owner changed/
+  )
+  assert.equal(JSON.stringify(await h.recover('queue')), JSON.stringify(before))
+  h.recovery.source.document = '999:0'
+  h.recoveryDigest = h.protocol.custodyDigest(h.recovery)
+  await assert.rejects(h.recover('queue'), /queue owner changed/)
+  assert.equal(h.calls.length, 0)
+})
+
+test('startup fresh registration rejects any completed position or changed ordered membership', async () => {
+  for (const changed of ['bits', 'identity']) {
+    const h = await boundaryHarness(3, false)
+    authorizeRecovery(h, changed === 'bits' ? '100' : '000')
+    const identity =
+      changed === 'identity'
+        ? h
+            .load('download/QueueOutcomeProtocol.ts')
+            .outcomeQueue(101, 'b'.repeat(64), 3)
+        : h.queue
+    await assert.rejects(
+      h.send({ msg: 'ppbd_custody_queue', identity, document: h.document }),
+      /holds/
+    )
+    assert.equal(await h.recover('queue'), null)
+    assert.equal(h.calls.length, 0)
+  }
+})
+
+test('startup closes a pending pre-GET attempt, preserves exact bits and requires separate adoption', async () => {
+  const h = await boundaryHarness()
+  const pending = await h.beginAt(0, 1)
+  const oldSender = h.sender
+  authorizeRecovery(h, '000')
+  h.restart()
+  const row = await h.recover('outcome', { attempt: pending.attempt })
+  assert.equal(row.state, 'unresolved')
+  assert.equal(row.reason, 'recovered-interruption')
+  assert.equal(JSON.stringify(row.owner), JSON.stringify(pending.owner))
+  assert.deepEqual(Object.keys(row.copies), [])
+  const writes = h.writes
+  assert.equal(
+    (await h.recover('outcome', { attempt: pending.attempt })).digest,
+    row.digest
+  )
+  assert.equal(h.writes, writes, 'lost outcome reply is reconciled by a read')
+  await assert.rejects(h.recover('seal', {}, oldSender), /authority/)
+  const seal = await h.recover('seal')
+  assert.equal(seal.bits, '000')
+  await assert.rejects(h.adopt(seal, { bits: '100' }), /holds/)
+  await h.adopt(seal)
+  await assert.rejects(h.beginAt(0, 2), /holds/)
+  h.recovery = undefined // Only the owning host clears its verified intent.
+  await h.beginAt(0, 2)
+  assert.equal(h.calls.length, 0)
+  assert.equal((await h.rows()).length, 2)
+})
+
+test('startup hands off a completed copy without a producer callback or another browser save', async () => {
+  const h = await boundaryHarness()
+  const pending = await h.beginAt(0, 1)
+  const copy = await h.send(h.request('3'.repeat(32), { position: 0 }))
+  h.complete()
+  authorizeRecovery(h, '000')
+  h.restart()
+  await h.recover('reconcile', h.bound(copy, 'read'))
+  await assert.rejects(
+    h.recover('outcome', { attempt: pending.attempt }),
+    /unsettled copies/
+  )
+  const ready = await h.recover(
+    'acknowledge',
+    h.bound(copy, 'read', { readyDigest: 'b'.repeat(64) })
+  )
+  assert.equal(h.messages.length, 0)
+  const handoffDigest = h.protocol.custodyDigest(
+    h.load('serviceWorker/CustodyJournal.ts').handoffRecord(ready)
+  )
+  await h.recover('release', h.bound(copy, 'read', { handoffDigest }))
+  h.restart()
+  const released = await h.recover('read', h.bound(copy, 'read'))
+  assert.equal(released.state, 'released')
+  assert.equal(JSON.stringify(released.owner), JSON.stringify(copy.owner))
+  const row = await h.recover('outcome', { attempt: pending.attempt })
+  assert.equal(
+    row.state,
+    'unresolved',
+    'a closed copy cannot infer native completion'
+  )
+  assert.equal(row.copies[copy.copy].state, 'released')
+  assert.equal((await h.recover('seal')).bits, '000')
+  assert.equal(h.calls.length, 1)
+})
+
+for (const state of [
+  'missing',
+  'interrupted',
+  'in_progress',
+  'ambiguous',
+  'wrong-file',
+]) {
+  test(`startup ${state} copy requires proven isolation and never repeats a save`, async () => {
+    const h = await boundaryHarness()
+    const pending = await h.beginAt(0, 1)
+    const copy = await h.send(h.request('3'.repeat(32), { position: 0 }))
+    if (state === 'missing') h.items = []
+    if (state === 'interrupted') h.items[0].state = state
+    if (state === 'ambiguous') h.items.push({ ...h.items[0] })
+    if (state === 'wrong-file') h.items[0].filename += '.wrong'
+    authorizeRecovery(h, '000')
+    const request = h.bound(copy, 'read', {
+      reason: state,
+      recoveryDigest: 'c'.repeat(64),
+    })
+    if (['missing', 'interrupted'].includes(state)) {
+      const retained = await h.recover('retain_retry', request)
+      assert.equal(retained.state, 'retry')
+      const row = await h.recover('outcome', { attempt: pending.attempt })
+      assert.equal(row.copies[copy.copy].recovery, 'c'.repeat(64))
+      assert.equal(row.state, 'unresolved')
+      await h.recover('seal')
+    } else {
+      await assert.rejects(
+        h.recover('retain_retry', request),
+        /safely isolated/
+      )
+      await assert.rejects(
+        h.recover('outcome', { attempt: pending.attempt }),
+        /unsettled copies/
+      )
+      await assert.rejects(h.recover('seal'), /handoff still pending/)
+    }
+    assert.equal(h.calls.length, 1)
+  })
+}
+
+test('startup outcome persistence failure keeps the pending obligation across worker replacement', async () => {
+  const h = await boundaryHarness()
+  const pending = await h.beginAt(0, 1)
+  authorizeRecovery(h, '000')
+  h.abortWrite = h.writes + 1
+  await assert.rejects(
+    h.recover('outcome', { attempt: pending.attempt }),
+    /transaction (aborted|failed)/i
+  )
+  h.restart()
+  assert.equal(
+    (await h.recover('attempt', { attempt: pending.attempt })).digest,
+    pending.digest
+  )
+  await assert.rejects(h.recover('seal'), /pending/)
+  assert.equal(h.calls.length, 0)
+})
+
+for (const change of [
+  'absent',
+  'digest',
+  'preparation',
+  'missing-preparation',
+  'source',
+  'target',
+  'queue',
+  'bits',
+  'extra',
+  'storage',
+]) {
+  test(`startup rejects ${change} authority drift before mutating the attempt`, async () => {
+    const h = await boundaryHarness()
+    const pending = await h.beginAt(0, 1)
+    authorizeRecovery(h, '000')
+    if (change === 'absent') h.recovery = undefined
+    if (change === 'digest') h.recoveryDigest = '0'.repeat(64)
+    if (change === 'preparation') h.preparation = 'b'.repeat(64)
+    if (change === 'missing-preparation') h.preparation = undefined
+    if (change === 'source') h.recovery.source.document = '999-456:7'
+    if (change === 'target') h.recovery.target.browserDocument = '7'.repeat(32)
+    if (change === 'queue')
+      h.recovery.identity = h
+        .load('download/QueueOutcomeProtocol.ts')
+        .outcomeQueue(102, 'b'.repeat(64), 3)
+    if (change === 'bits') h.recovery.bits = '001'
+    if (change === 'extra') h.recovery.extra = true
+    if (change === 'storage') h.storageError = true
+    if (['source', 'target', 'queue'].includes(change))
+      h.recoveryDigest = h.protocol.custodyDigest(h.recovery)
+    const writes = h.writes
+    await assert.rejects(h.recover('outcome', { attempt: pending.attempt }))
+    assert.equal(h.writes, writes)
+    assert.equal((await h.rows())[0].digest, pending.digest)
+    assert.equal(h.calls.length, 0)
+  })
+}
+
+test('startup fences both documents, refuses unsupported actions and cannot rewrite committed outcomes', async () => {
+  const h = await boundaryHarness()
+  await h.saveAt(0, 1)
+  const original = (await h.rows())[0]
+  const oldSender = h.sender
+  const oldDocument = h.document
+  authorizeRecovery(h, '100')
+  const writes = h.writes
+  for (const operation of [
+    'save',
+    'begin',
+    'download',
+    'navigate',
+    'start',
+    'unknown',
+  ])
+    await assert.rejects(h.recover(operation), /unsupported/)
+  await assert.rejects(
+    h.send({ ...h.request(), document: oldDocument }, oldSender),
+    /holds/
+  )
+  await assert.rejects(h.beginAt(1, 2), /holds/)
+  const recovered = await h.recover('outcome', { attempt: original.attempt })
+  assert.equal(recovered.digest, original.digest)
+  assert.equal(recovered.state, 'saved')
+  assert.equal(h.writes, writes)
+  assert.equal(h.calls.length, 1)
+  const seal = await h.recover('seal')
+  await assert.rejects(h.adopt(seal, { bits: '010' }), /holds/)
+  assert.equal((await h.readBoundary(seal.boundary)).adopted, undefined)
+})
+
+test('startup authority has exact bounded fields and never treats missing queue data as empty', async () => {
+  const h = await boundaryHarness()
+  authorizeRecovery(h, '000')
+  const { validateCustodyRecovery } = h.load(
+    'download/CustodyRecoveryProtocol.ts'
+  )
+  for (const changed of [
+    { bits: null },
+    { identity: null },
+    { bits: '00x' },
+    { source: h.recovery.target },
+    { hostIntent: 'invalid' },
+  ])
+    assert.throws(() => validateCustodyRecovery({ ...h.recovery, ...changed }))
+  const protocol = h.load('download/QueueOutcomeProtocol.ts')
+  const largest = {
+    ...h.recovery,
+    identity: protocol.outcomeQueue(101, 'a'.repeat(64), 10000),
+    bits: '0'.repeat(10000),
+  }
+  assert.equal(validateCustodyRecovery(largest).bits.length, 10000)
+  assert.throws(() =>
+    validateCustodyRecovery({
+      ...largest,
+      identity: protocol.outcomeQueue(101, 'a'.repeat(64), 10001),
+      bits: '0'.repeat(10001),
+    })
+  )
+})
+
+test('authority change during browser reconciliation holds while retaining the committed evidence', async () => {
+  const h = await boundaryHarness()
+  await h.beginAt(0, 1)
+  const copy = await h.send(h.request('3'.repeat(32), { position: 0 }))
+  h.complete()
+  authorizeRecovery(h, '000')
+  const search = h.browser.downloads.search
+  h.browser.downloads.search = async (query) => {
+    const value = await search(query)
+    h.recovery.hostIntent = '0'.repeat(64)
+    return value
+  }
+  await assert.rejects(
+    h.recover('reconcile', h.bound(copy, 'read')),
+    /during reconciliation/
+  )
+  assert.equal((await h.journal.read(copy.copy)).state, 'complete')
+  await assert.rejects(
+    h.recover(
+      'acknowledge',
+      h.bound(copy, 'read', { readyDigest: 'b'.repeat(64) })
+    ),
+    /authority/
+  )
+  assert.equal(h.calls.length, 1)
+})
+
+test('document export recovery binds the original document and preparation without inventing a native queue', async () => {
+  const h = await boundaryHarness()
+  const copy = await h.send({
+    ...h.request(),
+    noReply: true,
+    intent: h.protocol.copyIntent('4'.repeat(32), {
+      scope: 'document',
+      preparation: h.preparation,
+      document: '123-456',
+      kind: 'auxiliary',
+      archive_key: 'export.json',
+      bytes: 3,
+      sha256: h.identity.sha256,
+    }),
+    document: '123-456:0',
+  })
+  h.complete()
+  authorizeRecovery(h, null, null)
+  await h.recover('reconcile', h.bound(copy, 'read'))
+  const ready = await h.recover(
+    'acknowledge',
+    h.bound(copy, 'read', { readyDigest: 'b'.repeat(64) })
+  )
+  assert.equal(ready.owner.document, '123-456:0')
+  await assert.rejects(h.recover('seal'), /no recovery queue/)
+  assert.equal(h.messages.length, 0)
+  assert.equal(h.calls.length, 1)
+})
+
 test('two queue adoptions retain exact bits, historic outcomes and released copies while archive work remains', async () => {
   const h = await boundaryHarness()
   const digests = []
@@ -2326,7 +2749,9 @@ test('two queue adoptions retain exact bits, historic outcomes and released copi
       )
     } else {
       h.replaceDocument(3)
-      await assert.rejects(h.adopt(boundary), /boundary changed/)
+      const adopted = await h.adopt(boundary)
+      assert.equal(adopted.purpose, 'retire')
+      await assert.rejects(h.beginAt(0, 99), /open queue/)
     }
   }
   assert.deepEqual(

@@ -22,7 +22,8 @@ A restart seal closes the queue. One different actual browser document may adopt
 that exact seal and bitmap. Repeated reads or the same committed adoption do not
 reassign ownership, and an old seal cannot reopen a later sealed queue. Historic
 attempts and copy owners remain unchanged. Retirement seals require a completely
-accounted bitmap and cannot be adopted. These messages do not independently prove
+accounted bitmap. One successor may adopt a retirement seal, but its queue and
+native/export producers stay closed; only retirement can follow. These messages do not independently prove
 native writes have settled, settings are approved, loaded code matches, or the
 host owns its lock; the existing supervisor must verify those before issuing a
 single-use lifecycle command with a durable host intent.
@@ -82,8 +83,42 @@ command reply calls this query; it never resubmits retirement. Missing or change
 data holds recovery. Native retirement data consumes profile disk space and must
 be included in capacity measurements; there is no expiry or pruning in this path.
 
-The host lifecycle orchestration, unplanned-startup retry reconciliation, archive
-collector and disk controls must still be integrated and tested before deployment.
+For unplanned document loss, the existing host supervisor can provision the private
+`ppbdCustodyRecoveryV1` authority after independently proving the previous owner
+cannot act. It must hold the existing locks, verify the loaded release and dedicated
+replacement document, preserve the exact ordered queue/bitmap/settings and publish
+a durable host intent first. The authority binds that intent digest, preparation,
+original owner, actual successor document, exact native identity/bitmap and one
+boundary ID. It is not evidence of process exclusion by itself.
+
+`ppbd_custody_recover` accepts only bounded reads and metadata reconciliation of
+existing records: `read`, `queue`, `attempt`, `reconcile`, `acknowledge`, `release`,
+`retain_retry`, `outcome` and `seal`. Each request binds the authority digest and
+successor `actorDocument`; copy operations retain the original `document` binding.
+The worker rechecks the authority after each operation. Ordinary mutations are
+fenced while it exists, except adoption of its exact seal by that successor or
+fresh registration of its exact all-pending queue. Registration still cannot
+take an existing queue from the original owner. The bounded `queue` read
+distinguishes a provably absent registration from a malformed or foreign record.
+If a crash preceded registration, the host must first account for exports and
+prove no attempts exist, then use the normal single-use native arm command.
+The recovery fence continues blocking attempts and saves until the host verifies
+activation and removes its authority.
+No recovery operation issues a GET, browser save, callback to a replacement
+producer, import, navigation or start. Original copy and attempt owners remain
+unchanged. A pending attempt can become `unresolved/recovered-interruption` only
+after every associated copy is released to archival or durably isolated for retry.
+Existing outcomes cannot be rewritten or inferred from HTTP/save success.
+
+The host must reconcile lost acknowledgements by reading records, not replaying
+actions. After separately verifying native adoption, it may clear its authority
+and allow normal work through the existing admission path. Completed native tasks
+stay frozen through adoption and require verified retirement before another wave.
+When there is provably no native task, an explicit null identity/bitmap permits
+only reconciliation of document exports; it cannot seal or authorize a queue.
+An unavailable marker, changed owner/bitmap/preparation, ambiguous save, active
+write or uncommitted obligation holds. The host recovery orchestrator, archive
+collector integration and disk controls must still be tested together before deployment.
 No pending-file protection is relaxed by this source change.
 Do not downgrade a profile containing this database to a version-2-only worker;
 the release rollback must preserve new records and use a compatible worker.

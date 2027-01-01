@@ -47,6 +47,7 @@ export type OutcomeReason =
   | '500'
   | 'browser-save-failed'
   | 'download-failed'
+  | 'recovered-interruption'
   | 'user-cancelled'
 
 /** 每个位置最多开始八次受控尝试；未解决记录永不因预算耗尽而被删除。 */
@@ -139,8 +140,8 @@ export function validateQueueBoundary(value: unknown): QueueBoundary {
   if (row.adopted !== undefined) {
     const adopted = validateOutcomeOwner(row.adopted)
     requireCustody(
-      result.purpose === 'restart' &&
-        adopted.browserDocument !== owner.browserDocument,
+      adopted.browserDocument !== owner.browserDocument &&
+        adopted.document !== owner.document,
       'invalid successor document'
     )
     return { ...result, digest: row.digest, adopted }
@@ -228,6 +229,7 @@ export function outcomeStatus(reason: OutcomeReason): OutcomeStatus {
       '500',
       'browser-save-failed',
       'download-failed',
+      'recovered-interruption',
     ].includes(reason),
     'unknown outcome reason'
   )

@@ -263,6 +263,20 @@ export class QueueOutcomeJournal extends CustodyJournal {
     )
   }
 
+  /** 恢复授权内区分未登记队列与损坏记录；缺失只返回 null，不创建或认领。 */
+  async inspectQueue(value: unknown) {
+    const identity = validateOutcomeQueue(value)
+    return this.transaction<QueueRow | null>(
+      ['queues'],
+      'readonly',
+      (tx, done, read) => {
+        read(tx.objectStore('queues').get(identity.queue), (value) =>
+          done(value === undefined ? null : queueRow(value, identity))
+        )
+      }
+    )
+  }
+
   /** 在任何 GET 或历史跳过之前登记尝试；重发同一意图只读取原记录。 */
   async begin(
     value: unknown,
@@ -428,6 +442,13 @@ export class QueueOutcomeJournal extends CustodyJournal {
                       ['saved', 'unresolved', 'cancelled'].includes(state),
                     'skip with outstanding copies'
                   )
+                  if (reason === 'recovered-interruption')
+                    requireCustody(
+                      Object.values(copies).every((copy) =>
+                        ['released', 'retry'].includes(copy.state)
+                      ),
+                      'recovered attempt has unsettled copies'
+                    )
                   const { digest: _digest, ...pending } = previous
                   const payload = { ...pending, state, reason, copies }
                   const row = attemptRow({
@@ -441,6 +462,20 @@ export class QueueOutcomeJournal extends CustodyJournal {
             }
           )
         })
+      }
+    )
+  }
+
+  /** 启动恢复只读取一个原始尝试；缺失、损坏或外来身份不能当作未开始。 */
+  async readAttempt(attempt: unknown) {
+    requireCustody(isHex(attempt, 32), 'invalid attempt id')
+    return this.transaction<QueueAttempt>(
+      ['attempts'],
+      'readonly',
+      (tx, done, read) => {
+        read(tx.objectStore('attempts').get(attempt), (value) =>
+          done(attemptRow(value))
+        )
       }
     )
   }
@@ -654,7 +689,7 @@ export class QueueOutcomeJournal extends CustodyJournal {
     )
   }
 
-  /** 原封口的位图和摘要必须完全一致；只把开放权限转给一个新文档。 */
+  /** 原封口只交给一个新文档；完成队列始终关闭，只能继续退役。 */
   async adoptBoundary(
     id: unknown,
     digest: unknown,
@@ -679,8 +714,8 @@ export class QueueOutcomeJournal extends CustodyJournal {
             boundary.digest === digest &&
               boundary.bits === bits &&
               boundary.preparation === preparation &&
-              boundary.purpose === 'restart' &&
-              boundary.owner.browserDocument !== owner.browserDocument,
+              boundary.owner.browserDocument !== owner.browserDocument &&
+              boundary.owner.document !== owner.document,
             'adoption boundary changed'
           )
           read(queues.get(boundary.identity.queue), (value) => {
@@ -691,7 +726,7 @@ export class QueueOutcomeJournal extends CustodyJournal {
             )
             if (boundary.adopted) {
               requireCustody(
-                !queue.closed &&
+                queue.closed === (boundary.purpose === 'retire') &&
                   canonical(boundary.adopted) === canonical(owner),
                 'queue already adopted elsewhere or resealed'
               )
@@ -704,7 +739,11 @@ export class QueueOutcomeJournal extends CustodyJournal {
                 ...boundary,
                 adopted: owner,
               })
-              queues.put({ ...queue, owner, closed: false })
+              queues.put({
+                ...queue,
+                owner,
+                closed: boundary.purpose === 'retire',
+              })
               boundaries.put(adopted)
               done(adopted)
             })

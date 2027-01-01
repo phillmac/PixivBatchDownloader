@@ -336,7 +336,12 @@ class NativeOutcomes {
     validateBoundaryBits(
       identity,
       checkpoint.bits,
-      request.command === 'seal' ? request.purpose : 'restart'
+      request.command === 'seal'
+        ? request.purpose
+        : request.command === 'adopt' &&
+            checkpoint.completed === checkpoint.total
+          ? 'retire'
+          : 'restart'
     )
     requireCustody(
       checkpoint.total <= boundaryLimits.positions &&
@@ -456,7 +461,10 @@ class NativeOutcomes {
               !boundary.adopted &&
               boundary.purpose === request.purpose
             : boundary.digest === request.digest &&
-              boundary.purpose === 'restart' &&
+              boundary.purpose ===
+                (checkpoint.completed === checkpoint.total
+                  ? 'retire'
+                  : 'restart') &&
               boundary.adopted?.document === document),
         'native lifecycle boundary changed'
       )
@@ -475,7 +483,8 @@ class NativeOutcomes {
       row.queue === identity.queue &&
         canonical(row.identity) === canonical(identity) &&
         owner.document === document &&
-        row.closed === (request.command === 'seal') &&
+        row.closed ===
+          (request.command === 'seal' || boundary?.purpose === 'retire') &&
         (await current()),
       'native lifecycle queue changed'
     )
@@ -490,13 +499,14 @@ class NativeOutcomes {
     if (request.command !== 'seal') {
       exportCustody.bindQueue(identity.queue, document)
       this.active = { identity, document }
-      exportCustody.release()
-      this.held = false
+      if (boundary?.purpose !== 'retire') {
+        exportCustody.release()
+        this.held = false
+      }
     }
     this.lifecycle = undefined
     return {
-      state:
-        request.command === 'seal' ? ('sealed' as const) : ('active' as const),
+      state: this.held ? ('sealed' as const) : ('active' as const),
       boundary,
       acknowledgement: intent.acknowledgement,
       custody: this.snapshot(),
@@ -559,7 +569,6 @@ class NativeOutcomes {
       boundary.boundary === boundaryId &&
         boundary.digest === digest &&
         boundary.purpose === 'retire' &&
-        !boundary.adopted &&
         boundary.preparation === preparation &&
         boundary.bits === checkpoint.bits &&
         canonical(boundary.identity) === canonical(identity) &&
@@ -567,8 +576,8 @@ class NativeOutcomes {
         row.queue === identity.queue &&
         canonical(row.identity) === canonical(identity) &&
         canonical(validateOutcomeOwner(row.owner)) ===
-          canonical(boundary.owner) &&
-        boundary.owner.document === document &&
+          canonical(boundary.adopted || boundary.owner) &&
+        (boundary.adopted || boundary.owner).document === document &&
         (await current()),
       'native retirement seal changed'
     )

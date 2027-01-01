@@ -16,6 +16,11 @@ import {
 import { CustodyRow, handoffRecord, hasLocalHandoff } from './CustodyJournal'
 import { QueueOutcomeJournal } from './QueueOutcomeJournal'
 import { OutcomeReason } from '../download/QueueOutcomeProtocol'
+import {
+  CustodyRecovery,
+  custodyRecoveryKey,
+  validateCustodyRecovery,
+} from '../download/CustodyRecoveryProtocol'
 
 /** 只在明确的 custody 消息中使用；旧流程仍由既有 worker 处理。 */
 export class CustodyWorker {
@@ -40,9 +45,40 @@ export class CustodyWorker {
   private bound(
     row: CustodyRow,
     request: Record<string, unknown>,
-    sender: browser.Runtime.MessageSender
+    sender: browser.Runtime.MessageSender,
+    recovery?: CustodyRecovery
   ) {
     const owner = this.sender(sender)
+    if (recovery) {
+      const identity = row.intent.identity,
+        source = recovery.source
+      requireCustody(
+        owner.tab === recovery.target.tab &&
+          owner.browserDocument === recovery.target.browserDocument &&
+          row.intentDigest === request.intentDigest &&
+          row.owner.document === request.document &&
+          row.owner.tab === source.tab &&
+          row.owner.browserDocument === source.browserDocument,
+        'recovery copy owner changed'
+      )
+      if (isAssetCopy(identity) || identity.scope === 'queue')
+        requireCustody(
+          recovery.identity &&
+            identity.queue === recovery.identity.queue &&
+            (!isAssetCopy(identity) ||
+              identity.position < recovery.identity.total) &&
+            row.owner.document === source.document,
+          'recovery queue changed'
+        )
+      if (!isAssetCopy(identity))
+        requireCustody(
+          identity.preparation === recovery.preparation &&
+            identity.document === source.document.split(':')[0] &&
+            row.owner.document.split(':')[0] === identity.document,
+          'recovery export changed'
+        )
+      return row
+    }
     requireCustody(
       row.intentDigest === request.intentDigest &&
         row.owner.document === request.document &&
@@ -147,9 +183,10 @@ export class CustodyWorker {
   /** 已有监督器触发的只读浏览器核对；不会发起 GET、保存、恢复或删除。 */
   private async reconcile(
     request: Record<string, unknown>,
-    sender: browser.Runtime.MessageSender
+    sender: browser.Runtime.MessageSender,
+    recovery?: CustodyRecovery
   ) {
-    const row = this.bound(await this.row(request), request, sender)
+    const row = this.bound(await this.row(request), request, sender, recovery)
     if (
       hasLocalHandoff(row.state) ||
       row.state === 'retry' ||
@@ -184,7 +221,7 @@ export class CustodyWorker {
     )
       reason = 'wrong-file'
     return this.journal.update(row.copy, (current) => {
-      this.bound(current, request, sender)
+      this.bound(current, request, sender, recovery)
       // 异步查询不能清除期间提交的确认、身份冲突或歧义。
       if (
         hasLocalHandoff(current.state) ||
@@ -211,13 +248,14 @@ export class CustodyWorker {
   /** 主机已封存关闭的残留与恢复义务；绝不把该状态当作 saved 或删除许可。 */
   private async retainRetry(
     request: Record<string, unknown>,
-    sender: browser.Runtime.MessageSender
+    sender: browser.Runtime.MessageSender,
+    recovery?: CustodyRecovery
   ) {
     requireCustody(isHex(request.recoveryDigest), 'missing recovery digest')
     const recoveryDigest = request.recoveryDigest
-    const row = await this.reconcile(request, sender)
+    const row = await this.reconcile(request, sender, recovery)
     return this.journal.update(row.copy, (current) => {
-      this.bound(current, request, sender)
+      this.bound(current, request, sender, recovery)
       requireCustody(
         !this.creating.has(current.copy) &&
           (current.state === 'unresolved' || current.state === 'retry') &&
@@ -238,13 +276,14 @@ export class CustodyWorker {
   /** 仅在主机完成文件封存后提交确认；发送失败保留记录供同一文档重投结果。 */
   private async acknowledge(
     request: Record<string, unknown>,
-    sender: browser.Runtime.MessageSender
+    sender: browser.Runtime.MessageSender,
+    recovery?: CustodyRecovery
   ) {
     requireCustody(isHex(request.readyDigest), 'missing host handoff digest')
     const readyDigest = request.readyDigest
-    const row = this.bound(await this.row(request), request, sender)
+    const row = this.bound(await this.row(request), request, sender, recovery)
     const committed = await this.journal.update(row.copy, (current) => {
-      this.bound(current, request, sender)
+      this.bound(current, request, sender, recovery)
       requireCustody(
         current.state === 'complete' || hasLocalHandoff(current.state),
         'browser save incomplete'
@@ -258,6 +297,8 @@ export class CustodyWorker {
         ? current
         : { ...current, state: 'acknowledged', readyDigest }
     })
+    // 恢复不把旧下载的成功通知交给替换文档，也不尝试唤醒已经退出的生产者。
+    if (recovery) return committed
     // 不复用旧的 onChanged 成功分支：浏览器完成只证明需要主机检查。
     // 提交期间页面可能已替换；浏览器必须只把确认交给原始顶层文档。
     const target = {
@@ -284,11 +325,12 @@ export class CustodyWorker {
   /** 主机已发布交接记录后结束轮询；丢失回复只能读取确认，不再保存文件。 */
   private async release(
     request: Record<string, unknown>,
-    sender: browser.Runtime.MessageSender
+    sender: browser.Runtime.MessageSender,
+    recovery?: CustodyRecovery
   ) {
-    const row = this.bound(await this.row(request), request, sender)
+    const row = this.bound(await this.row(request), request, sender, recovery)
     return this.journal.update(row.copy, (current) => {
-      this.bound(current, request, sender)
+      this.bound(current, request, sender, recovery)
       const handoffDigest = custodyDigest(handoffRecord(current))
       requireCustody(
         request.handoffDigest === handoffDigest,
@@ -296,6 +338,143 @@ export class CustodyWorker {
       )
       return { ...current, state: 'released', handoffDigest }
     })
+  }
+
+  /** 主机私有授权仍须匹配当前准备记录；字段缺失不降级为普通下载模式。 */
+  private async recoveryAuthority() {
+    const stored = await browser.storage.local.get([
+      custodyPreparationKey,
+      custodyRecoveryKey,
+    ])
+    if (stored[custodyRecoveryKey] === undefined) return null
+    const recovery = validateCustodyRecovery(stored[custodyRecoveryKey])
+    requireCustody(
+      validatePreparation(stored[custodyPreparationKey]) ===
+        recovery.preparation,
+      'startup recovery preparation changed'
+    )
+    return recovery
+  }
+
+  /** 恢复期间冻结普通写操作；新文档只能认领封口或登记尚未开始的新队列。 */
+  private async guardRecovery(
+    request: Record<string, unknown>,
+    sender: browser.Runtime.MessageSender
+  ) {
+    if (
+      [
+        'ppbd_custody_boundary_read',
+        'ppbd_custody_queue_read',
+        'ppbd_custody_outcomes',
+        'ppbd_custody_read',
+        'ppbd_custody_inspect',
+        'ppbd_custody_pending',
+      ].includes(String(request.msg))
+    )
+      return
+    const recovery = await this.recoveryAuthority()
+    if (!recovery) return
+    const owner = { ...this.sender(sender), document: request.document }
+    requireCustody(
+      recovery.identity &&
+        canonical(owner) === canonical(recovery.target) &&
+        ((request.msg === 'ppbd_custody_boundary_adopt' &&
+          request.boundary === recovery.boundary &&
+          request.bits === recovery.bits &&
+          request.preparation === recovery.preparation) ||
+          (request.msg === 'ppbd_custody_queue' &&
+            recovery.bits === '0'.repeat(recovery.identity.total) &&
+            canonical(request.identity) === canonical(recovery.identity))),
+      'startup recovery holds ordinary mutations'
+    )
+  }
+
+  /** 有界核对既有副本和尝试；不包含 GET、保存、导入、导航或开始命令。 */
+  private async recover(
+    request: Record<string, unknown>,
+    sender: browser.Runtime.MessageSender
+  ) {
+    requireCustody(
+      [
+        'read',
+        'queue',
+        'attempt',
+        'reconcile',
+        'acknowledge',
+        'release',
+        'retain_retry',
+        'outcome',
+        'seal',
+      ].includes(String(request.operation)),
+      'unsupported startup recovery operation'
+    )
+    const recovery = await this.recoveryAuthority(),
+      actor = { ...this.sender(sender), document: request.actorDocument }
+    requireCustody(
+      recovery &&
+        request.recovery === custodyDigest(recovery) &&
+        canonical(actor) === canonical(recovery.target) &&
+        this.creating.size === 0,
+      'startup recovery authority changed or save pending'
+    )
+    let result: unknown
+    if (request.operation === 'queue') {
+      requireCustody(recovery.identity, 'no recovery queue')
+      const row = await this.journal.inspectQueue(recovery.identity)
+      requireCustody(
+        !row ||
+          [canonical(recovery.source), canonical(recovery.target)].includes(
+            canonical(row.owner)
+          ),
+        'recovery queue owner changed'
+      )
+      result = row
+    } else if (request.operation === 'seal') {
+      requireCustody(recovery.identity && recovery.bits, 'no recovery queue')
+      result = await this.journal.sealBoundary(
+        recovery.boundary,
+        recovery.identity,
+        recovery.bits,
+        recovery.bits.includes('0') ? 'restart' : 'retire',
+        recovery.preparation,
+        recovery.source
+      )
+    } else if (
+      request.operation === 'attempt' ||
+      request.operation === 'outcome'
+    ) {
+      const row = await this.journal.readAttempt(request.attempt)
+      requireCustody(
+        recovery.identity &&
+          row.identity.queue === recovery.identity.queue &&
+          row.identity.position < recovery.identity.total &&
+          canonical(row.owner) === canonical(recovery.source),
+        'recovery attempt identity changed'
+      )
+      result =
+        request.operation === 'outcome' && row.state === 'pending'
+          ? await this.journal.finish(
+              row.attempt,
+              'recovered-interruption',
+              recovery.source
+            )
+          : row
+    } else if (request.operation === 'read') {
+      result = this.bound(await this.row(request), request, sender, recovery)
+    } else if (request.operation === 'reconcile') {
+      result = await this.reconcile(request, sender, recovery)
+    } else if (request.operation === 'acknowledge') {
+      result = await this.acknowledge(request, sender, recovery)
+    } else if (request.operation === 'release') {
+      result = await this.release(request, sender, recovery)
+    } else {
+      result = await this.retainRetry(request, sender, recovery)
+    }
+    requireCustody(
+      canonical(await this.recoveryAuthority()) === canonical(recovery),
+      'startup recovery authority changed during reconciliation'
+    )
+    return result
   }
 
   /** 私有监督通道。没有匹配消息时不打开数据库或改变传统下载行为。 */
@@ -311,6 +490,9 @@ export class CustodyWorker {
     )
       return undefined
     return (async () => {
+      if (request.msg === 'ppbd_custody_recover')
+        return this.recover(request, sender)
+      await this.guardRecovery(request, sender)
       const documentOwner = this.sender(sender)
       const owner = { ...documentOwner, document: request.document }
       if (request.msg === 'ppbd_custody_boundary_read')
@@ -362,7 +544,8 @@ export class CustodyWorker {
       if (request.msg === 'ppbd_custody_outcome') {
         requireCustody(
           typeof request.attempt === 'string' &&
-            typeof request.reason === 'string',
+            typeof request.reason === 'string' &&
+            request.reason !== 'recovered-interruption',
           'missing outcome binding'
         )
         // finish 对原因进行封闭枚举验证；不会接受未知字符串作为成功。
