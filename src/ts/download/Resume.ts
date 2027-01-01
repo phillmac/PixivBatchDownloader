@@ -92,6 +92,12 @@ class Resume {
   private managedStateWritesBlocked = false
   /** 异步精确核对不能为后来替换的队列重新开放旧任务的位图写入。 */
   private managedWriteRevision = 0
+  /** 完整事务结束之前，定时位图写入仍属于未提交工作。 */
+  private pendingStateWrites = 0
+  /** 写入失败不自动清除；保存最后可靠状态，等待明确恢复。 */
+  private stateWriteFailed = false
+  /** 生命周期已冻结的原生任务；恢复、编辑和周期写入不能穿过此屏障。 */
+  private lifecycleTask?: number
   /** 每次恢复尝试递增；用于阻止旧 SPA 路由的异步恢复落地。 */
   private restoreGeneration = 0
   /** Tombstones deleted task ids so async reads issued before deletion cannot reclaim ownership. */
@@ -176,12 +182,13 @@ class Resume {
   /** 只在批次边界读取整份状态。事务提交后逐项比对，不能只相信完成数。 */
   public async committedStates(id: number) {
     await this.ready
-    if (this.managedStateWritesBlocked) return null
+    if (!this.writesSettled) return null
     const [meta, saved] = (await this.IDB.getMany([
       { storeName: this.metaName, key: id },
       { storeName: this.statesName, key: id },
     ])) as [TaskMeta | null, TaskStates | null]
     if (
+      !this.writesSettled ||
       !this.currentMeta ||
       this.currentMeta.id !== id ||
       this.taskId !== id ||
@@ -200,6 +207,44 @@ class Resume {
     )
       return null
     return saved.states.map((state) => (state === 1 ? '1' : '0')).join('')
+  }
+
+  /** 不只检查位图相等；待保存请求、事务和失败都阻止生命周期边界。 */
+  public get writesSettled() {
+    return (
+      !this.needPutStates &&
+      !this.managedStateWritesBlocked &&
+      !this.stateWriteFailed &&
+      this.pendingStateWrites === 0 &&
+      !this.saveDataDraining &&
+      this.pendingSaveRequests.length === 0
+    )
+  }
+
+  /** 在任何生命周期 await 前冻结已确认空闲的任务；同一冻结可只读核对。 */
+  public holdCheckpoint(id: number) {
+    requireCustody(
+      this.writesSettled &&
+        this.currentMeta?.id === id &&
+        this.taskId === id &&
+        (this.lifecycleTask === undefined || this.lifecycleTask === id) &&
+        exportCustody.snapshot().mode === 'managed',
+      'native checkpoint writes or ownership unsettled'
+    )
+    this.lifecycleTask = id
+    this.restoreGeneration++
+    this.restorePending = false
+  }
+
+  /** 完整认领并再次核对后才允许原生进度继续写入。 */
+  public releaseCheckpoint(id: number) {
+    requireCustody(
+      this.lifecycleTask === id &&
+        this.currentMeta?.id === id &&
+        this.writesSettled,
+      'native checkpoint boundary changed'
+    )
+    this.lifecycleTask = undefined
   }
 
   // 初始化数据库，获取数据库对象
@@ -333,8 +378,9 @@ class Resume {
     })
   }
 
-  // 恢复未完成任务的数据
+  /** 只在未冻结的文档中恢复现有任务，不穿过生命周期边界。 */
   private async restoreData() {
+    if (this.lifecycleTask !== undefined) return
     const generation = ++this.restoreGeneration
     const restoreUrl = this.getURL()
 
@@ -425,6 +471,10 @@ class Resume {
 
   /** 替换核对期间不能让定时器把新队列的位图写入旧任务。 */
   private async saveData(url = this.getURL()) {
+    requireCustody(
+      this.lifecycleTask === undefined,
+      'native checkpoint lifecycle held'
+    )
     this.fenceManagedStateWrites()
     const normalizedUrl = this.normalizeURL(url)
     const generation = this.persistenceGeneration
@@ -631,7 +681,7 @@ class Resume {
     )
   }
 
-  // 存储抓取结果。结果数组和任务 URL 在排队 saveData 时已快照，避免后续抓取污染。
+  /** 分块保存完整结果；未知写错误立即传播，最小分块仍过大时不会无界重试。 */
   private async saveTaskData(
     results: Result[],
     taskId: number,
@@ -654,11 +704,25 @@ class Resume {
       if (offset + data.data.length < results.length) {
         return this.saveTaskData(results, taskId, parts, generation, 0)
       }
-    } catch (error: Error | any) {
+    } catch (error: unknown) {
       console.error(error)
-      if (error.target && error.target.error && error.target.error.message) {
-        const msg = error.target.error.message as string
-        if (msg.includes('too large')) {
+      const target =
+        error && typeof error === 'object' && 'target' in error
+          ? error.target
+          : null
+      const failure =
+        target && typeof target === 'object' && 'error' in target
+          ? target.error
+          : error
+      const msg =
+        failure &&
+        typeof failure === 'object' &&
+        'message' in failure &&
+        typeof failure.message === 'string'
+          ? failure.message
+          : ''
+      if (msg) {
+        if (msg.includes('too large') && tryNum > 1) {
           return this.saveTaskData(
             results,
             taskId,
@@ -668,8 +732,8 @@ class Resume {
           )
         }
         log.error('IndexedDB: ' + msg)
-        throw error
       }
+      throw error
     }
   }
 
@@ -694,7 +758,7 @@ class Resume {
     ])
   }
 
-  // 定时 put 下载状态
+  /** 串行提交周期位图写入；未提交事务或错误都阻止重启边界。 */
   private async regularPutStates() {
     window.setInterval(() => {
       if (this.restorePending && !states.busy) {
@@ -704,6 +768,9 @@ class Resume {
         // 初次保存尚未提交时没有有效所有权；保留标记，等 currentMeta 建立后再写最新状态。
         if (
           this.managedStateWritesBlocked ||
+          this.lifecycleTask !== undefined ||
+          this.stateWriteFailed ||
+          this.pendingStateWrites !== 0 ||
           !this.currentMeta ||
           this.currentMeta.id !== this.taskId
         ) {
@@ -726,6 +793,7 @@ class Resume {
           stateSummary: downloadStates.summary(),
         }
         this.needPutStates = false
+        this.pendingStateWrites++
         void this.IDB.putManyIfPresent(
           [
             { storeName: this.statesName, data: statesData },
@@ -733,13 +801,22 @@ class Resume {
           ],
           this.metaName,
           updatedMeta.id
-        ).then((persisted) => {
-          if (!persisted) {
-            this.invalidateTaskOwnership(updatedMeta.id)
-          } else if (this.currentMeta?.id === updatedMeta.id) {
-            this.currentMeta = updatedMeta
-          }
-        })
+        )
+          .then((persisted) => {
+            if (!persisted) {
+              this.invalidateTaskOwnership(updatedMeta.id)
+            } else if (this.currentMeta?.id === updatedMeta.id) {
+              this.currentMeta = updatedMeta
+            }
+          })
+          .catch((error: unknown) => {
+            this.stateWriteFailed = true
+            console.error('原生位图提交失败，保留最后可靠断点', error)
+            EVT.fire('requestPauseDownload')
+          })
+          .finally(() => {
+            this.pendingStateWrites--
+          })
       }
     }, this.putStatesTime)
   }

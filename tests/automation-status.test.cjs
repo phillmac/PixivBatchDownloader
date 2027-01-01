@@ -1855,6 +1855,81 @@ test('a delayed identical snapshot cannot reopen writes after a newer managed qu
   assert.equal(h.putManyCalls.length, 0)
 })
 
+test('unknown or irreducibly oversized native chunk failures cannot publish a checkpoint', async () => {
+  for (const failure of [
+    new Error('synthetic chunk failure'),
+    { target: { error: { message: 'value too large' } } },
+  ]) {
+    const h = createResumeHarness({
+      custodyMode: 'managed',
+      initialResults: [{ id: '1' }],
+    })
+    await h.resume.ready
+    h.downloadStates.states = [-1]
+    let calls = 0
+    h.resume.IDB.add = async () => {
+      calls++
+      throw failure
+    }
+    await assert.rejects(h.resume.saveData(), (error) => error === failure)
+    assert.equal(calls, 1)
+    assert.equal(h.metaByUrl.size, 0)
+    assert.equal(h.statesById.size, 0)
+    assert.equal(h.resume.writesSettled, false)
+  }
+})
+
+test('native lifecycle waits for complete state transactions and preserves the checkpoint while held', async () => {
+  const h = retainedResumeHarness()
+  await h.resume.ready
+  await h.resume.saveData(h.url)
+  const original = h.resume.IDB.putManyIfPresent.bind(h.resume.IDB)
+  let release
+  h.resume.IDB.putManyIfPresent = async (...args) => {
+    await new Promise((resolve) => {
+      release = resolve
+    })
+    return original(...args)
+  }
+  h.fire('downloadPositionSettled')
+  assert.equal(h.resume.writesSettled, false)
+  for (const tick of h.intervalCallbacks) tick()
+  assert.equal(h.resume.writesSettled, false)
+  assert.equal(await h.resume.committedStates(101), null)
+  assert.throws(() => h.resume.holdCheckpoint(101), /unsettled/)
+  release()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(h.resume.writesSettled, true)
+  h.resume.holdCheckpoint(101)
+  assert.equal(await h.resume.committedStates(101), '10')
+  await assert.rejects(h.resume.saveData(h.url), /lifecycle held/)
+  const count = h.putManyCalls.length
+  for (const tick of h.intervalCallbacks) tick()
+  await h.resume.restoreData()
+  assert.equal(h.putManyCalls.length, count)
+  assert.deepEqual([...h.statesById.get(101).states], [1, -1])
+  h.resume.releaseCheckpoint(101)
+  assert.equal(h.resume.lifecycleTask, undefined)
+})
+
+test('a failed state transaction pauses and cannot be mistaken for a settled restart boundary', async () => {
+  const h = retainedResumeHarness()
+  await h.resume.ready
+  await h.resume.saveData(h.url)
+  h.resume.IDB.putManyIfPresent = async () => {
+    throw new Error('synthetic transaction failure')
+  }
+  h.downloadStates.states = [1, 1]
+  h.fire('downloadPositionSettled')
+  for (const tick of h.intervalCallbacks) tick()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(h.resume.writesSettled, false)
+  assert.equal(await h.resume.committedStates(101), null)
+  assert.ok(h.fired.includes('requestPauseDownload'))
+  assert.deepEqual(h.statesById.get(101).states, [1, -1])
+  assert.throws(() => h.resume.holdCheckpoint(101), /unsettled/)
+})
+
 test('verified identical managed snapshots allow normal completed bitmap persistence', async () => {
   const h = retainedResumeHarness()
   await h.resume.ready

@@ -37,7 +37,7 @@ export interface CustodyProducerBinding {
 export type AuxiliaryHandoff = (blob: Blob, archiveKey: string) => Promise<void>
 
 /** 只重试明确的临时消息读取故障，所有权、记录损坏和未知错误立即停止。 */
-function transientRead(error: unknown) {
+export function transientRead(error: unknown) {
   const message =
     error && typeof error === 'object' && 'message' in error
       ? error.message

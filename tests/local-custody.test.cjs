@@ -9,6 +9,497 @@ const ts = require('typescript')
 const { IDBFactory, IDBKeyRange } = require('fake-indexeddb')
 const { diagnosticsLoader } = require('./helpers/diagnostics-harness.cjs')
 
+for (const abort of [false, true])
+  test(`native chunk add waits for actual transaction completion: abort=${abort}`, async () => {
+    const h = harness(),
+      db = new (h.load('utils/IndexedDB.ts').IndexedDB)()
+    await db.open('synthetic-native-chunks', 1, (database) =>
+      database.createObjectStore('taskData', { keyPath: 'id' })
+    )
+    const transaction = db.db.transaction.bind(db.db)
+    let settled = false,
+      requested = false,
+      completed = false
+    db.db.transaction = (...args) => {
+      const tx = transaction(...args)
+      if (args[1] !== 'readwrite') return tx
+      assert.equal(args[2].durability, 'strict')
+      const objectStore = tx.objectStore.bind(tx)
+      tx.addEventListener('complete', () => {
+        completed = true
+      })
+      tx.objectStore = (name) => {
+        const store = objectStore(name),
+          add = store.add.bind(store)
+        store.add = (row) => {
+          const request = add(row)
+          request.addEventListener('success', () => {
+            requested = true
+            assert.equal(settled, false)
+            if (abort) tx.abort()
+          })
+          return request
+        }
+        return store
+      }
+      return tx
+    }
+    const writing = db
+      .add('taskData', { id: 1, data: ['synthetic'] })
+      .then(() => {
+        settled = true
+      })
+    if (abort) await assert.rejects(writing)
+    else await writing
+    assert.equal(requested, true)
+    assert.equal(completed, !abort)
+    assert.equal(settled, !abort)
+    const saved = await db.get('taskData', 1)
+    assert.equal(!!saved, !abort)
+    db.db.close()
+  })
+
+/** Actual checkpoint API, content producers and worker/IDB; only native storage/UI and host acknowledgements are synthetic. */
+function lifecycleHarness() {
+  const h = exportHarness()
+  h.bits = '000'
+  h.store = {
+    loggedUserID: '1',
+    result: [0, 1, 2].map((page) => ({
+      id: `100_p${page}`,
+      idNum: 100,
+      type: 0,
+      original: `synthetic-${page}`,
+      ext: 'png',
+      uploadDate: 'synthetic-date',
+    })),
+  }
+  h.settings = {
+    imageSize: 'original',
+    deduplication: true,
+    DonotCrawlAlreadyDownloadedWorks: true,
+    downloadUgoiraFirst: false,
+    autoStartDownload: false,
+    bmkAfterDL: false,
+  }
+  h.newDocument = (number) => {
+    const sender = {
+      tab: { id: 3 },
+      frameId: 0,
+      documentId: String(number).repeat(32),
+    }
+    h.sender = sender
+    h.currentDocument = sender.documentId
+    const f = {
+      document: `${number}-456:0`,
+      revision: 1,
+      writes: [],
+      reads: [],
+      nativeSettled: true,
+      historySettled: true,
+      held: false,
+    }
+    const url = 'https://www.pixiv.net/en/users/1',
+      location = { href: url }
+    const browser = {
+      ...h.browser,
+      runtime: {
+        ...h.browser.runtime,
+        sendMessage: async (request) => {
+          const read = request.msg.endsWith('_read')
+          ;(read ? f.reads : f.writes).push(request.msg)
+          await f.beforeSend?.(request)
+          const row = await h.send(request, sender)
+          if (request.msg === 'ppbd_custody_save') await h.ack(row)
+          if (f.loseReply === request.msg)
+            throw new Error('lost lifecycle acknowledgement')
+          return row
+        },
+      },
+    }
+    const resume = {
+      get writesSettled() {
+        return f.nativeSettled
+      },
+      committedStates: async () => h.bits,
+      holdCheckpoint: (id) => {
+        assert.equal(id, 101)
+        assert.equal(f.nativeSettled, true)
+        f.held = true
+      },
+      releaseCheckpoint: (id) => {
+        assert.equal(id, 101)
+        f.held = false
+      },
+    }
+    const deps = {
+      'webextension-polyfill': browser,
+      '../Config': { Config: {} },
+      '../EVT': {
+        EVT: {
+          fire: () => {
+            f.paused = true
+          },
+        },
+      },
+      '../store/Store': { store: h.store },
+      '../setting/Settings': { settings: h.settings },
+      './MissingAssets': { assetScope: (id) => id },
+      './Resume': { resume },
+      './DownloadRecord': {
+        downloadRecord: {
+          get writesSettled() {
+            return f.historySettled
+          },
+        },
+      },
+      './AutomationCommandBindings': {
+        getAutomationQueueIdentity: () => f.document,
+        getAutomationCommandBindings: () => ({
+          token: `${f.document}:${f.revision}`,
+        }),
+        consumeAutomationCommandToken: () => {
+          f.revision++
+        },
+      },
+      './AutomationCommands': {
+        getAutomationCommands: async () => {
+          const completed = [...h.bits].filter((x) => x === '1').length,
+            pending = h.bits.length - completed
+          return {
+            ready: true,
+            downloadReady: true,
+            url,
+            token: `${f.document}:${f.revision}`,
+            status: {
+              phase: pending
+                ? completed
+                  ? 'PAUSED_RESUMABLE'
+                  : 'READY'
+                : 'IDLE',
+              queueIdentity: f.document,
+              durable: {
+                id: 101,
+                total: 3,
+                completed,
+                pending,
+                inProgress: 0,
+                url,
+                URLWhenCrawlStart: url,
+              },
+              controller: {
+                taskCount: 0,
+                waitingCount: 0,
+                remainingDownload: pending,
+                resultLength: 3,
+                ...f.controller,
+              },
+            },
+          }
+        },
+      },
+    }
+    const context = vm.createContext({
+      console,
+      location,
+      TextEncoder,
+      Uint8Array,
+      Blob,
+      crypto: require('node:crypto').webcrypto,
+      performance,
+      URL: {
+        createObjectURL: () => 'blob:https://www.pixiv.net/synthetic',
+        revokeObjectURL() {},
+      },
+      window: { location, setTimeout, clearTimeout },
+    })
+    f.load = diagnosticsLoader(context, deps)
+    f.native = f.load('download/NativeOutcomes.ts').nativeOutcomes
+    f.exports = f.load('download/ExportCustody.ts').exportCustody
+    f.api = f.load('download/BatchCheckpoint.ts')
+    f.checkpoint = () =>
+      f.api.custodyCheckpoint(h.bits.includes('0') ? 'restart' : 'retire')
+    f.permit = async () => {
+      const cp = await f.checkpoint()
+      assert.ok(cp)
+      const {
+        taskId,
+        digest,
+        total,
+        completed,
+        queueIdentity,
+        bits,
+        token,
+        url,
+      } = cp
+      return {
+        taskId,
+        digest,
+        total,
+        completed,
+        queueIdentity,
+        bits,
+        token,
+        url,
+      }
+    }
+    f.run = async (operation, checkpoint) =>
+      f.api.runNativeLifecycle({
+        operation,
+        checkpoint: checkpoint || (await f.permit()),
+      })
+    f.finish = async (position, save = false) => {
+      const attempt = f.native.capture(
+        position,
+        h.store.result[position],
+        () => true
+      )
+      await attempt.begin(`synthetic-${number}-${position}`)
+      if (save) {
+        const copy = await attempt.save(
+          new Blob(['abc']),
+          'synthetic/original.png',
+          'original'
+        )
+        await h.release(copy)
+        f.copy = copy.copy
+      }
+      await attempt.finish(save ? 'complete' : 'duplicate')
+      h.bits = h.bits.slice(0, position) + '1' + h.bits.slice(position + 1)
+      f.revision++
+    }
+    return f
+  }
+  return h
+}
+
+test('native lifecycle performs two exact adoptions with a released copy still awaiting archival', async () => {
+  const h = lifecycleHarness(),
+    first = h.newDocument(1)
+  await first.run({ command: 'arm' })
+  await first.finish(0, true)
+  const sealed = await first.run({
+    command: 'seal',
+    boundary: 'a'.repeat(32),
+    purpose: 'restart',
+  })
+  assert.equal(sealed.boundary.bits, '100')
+  assert.equal(first.native.ready(), false)
+  assert.equal(first.held, true)
+  assert.equal((await h.journal.read(first.copy)).state, 'released')
+  const second = h.newDocument(2)
+  await second.run({
+    command: 'adopt',
+    boundary: sealed.boundary.boundary,
+    digest: sealed.boundary.digest,
+  })
+  assert.equal(second.native.ready(), true)
+  assert.equal(second.held, false)
+  await second.finish(1)
+  const next = await second.run({
+    command: 'seal',
+    boundary: 'b'.repeat(32),
+    purpose: 'restart',
+  })
+  const third = h.newDocument(3)
+  await third.run({
+    command: 'adopt',
+    boundary: next.boundary.boundary,
+    digest: next.boundary.digest,
+  })
+  await third.finish(2)
+  assert.equal(await third.api.batchCheckpoint(), null)
+  const retired = await third.run({
+    command: 'seal',
+    boundary: 'c'.repeat(32),
+    purpose: 'retire',
+  })
+  assert.equal(retired.boundary.bits, '111')
+  assert.equal(retired.boundary.purpose, 'retire')
+  assert.equal(h.calls.length, 1)
+  assert.equal((await h.journal.read(first.copy)).state, 'released')
+  assert.throws(
+    () => first.native.capture(1, h.store.result[1], () => true),
+    /drift/
+  )
+})
+
+test('lost arm, seal and adoption replies recover through reads without replaying a write', async () => {
+  const h = lifecycleHarness(),
+    first = h.newDocument(1)
+  first.loseReply = 'ppbd_custody_queue'
+  assert.equal(
+    (await first.run({ command: 'arm' })).acknowledgement,
+    'unavailable'
+  )
+  await first.finish(0)
+  first.loseReply = 'ppbd_custody_boundary_seal'
+  const boundary = (
+    await first.run({
+      command: 'seal',
+      boundary: 'a'.repeat(32),
+      purpose: 'restart',
+    })
+  ).boundary
+  const second = h.newDocument(2)
+  second.loseReply = 'ppbd_custody_boundary_adopt'
+  assert.equal(
+    (
+      await second.run({
+        command: 'adopt',
+        boundary: boundary.boundary,
+        digest: boundary.digest,
+      })
+    ).acknowledgement,
+    'unavailable'
+  )
+  assert.equal(first.writes.filter((x) => x === 'ppbd_custody_queue').length, 1)
+  assert.equal(
+    first.writes.filter((x) => x === 'ppbd_custody_boundary_seal').length,
+    1
+  )
+  assert.equal(
+    second.writes.filter((x) => x === 'ppbd_custody_boundary_adopt').length,
+    1
+  )
+  assert.equal(second.native.ready(), true)
+})
+
+test('transient lifecycle reads are bounded; explicit recovery reads the committed intent after exhaustion', async () => {
+  const h = lifecycleHarness(),
+    f = h.newDocument(1)
+  let reads = 0
+  f.beforeSend = async (request) => {
+    if (request.msg === 'ppbd_custody_queue_read' && ++reads <= 3)
+      throw new Error('The message port closed before a response was received.')
+  }
+  const permit = await f.permit()
+  await assert.rejects(f.run({ command: 'arm' }, permit), /port closed/)
+  assert.equal(reads, 3)
+  assert.equal(f.native.ready(), false)
+  assert.equal(f.held, true)
+  await assert.rejects(f.run({ command: 'arm' }, permit), /checkpoint mismatch/)
+  await f.run({ command: 'reconcile' })
+  assert.equal(f.native.ready(), true)
+  assert.equal(f.writes.filter((x) => x === 'ppbd_custody_queue').length, 1)
+})
+
+test('checkpoint corruption, settings or membership drift, active saves and unsettled writes stop before lifecycle writes', async () => {
+  for (const change of [
+    'bitmap',
+    'version',
+    'settings',
+    'active',
+    'native',
+    'history',
+  ]) {
+    const h = lifecycleHarness(),
+      f = h.newDocument(1)
+    await f.run({ command: 'arm' })
+    await f.finish(0)
+    const permit = await f.permit(),
+      count = f.writes.length
+    if (change === 'bitmap') h.bits = '010'
+    if (change === 'version') h.store.result[1].original = 'changed'
+    if (change === 'settings') h.settings.imageSize = 'regular'
+    if (change === 'active') f.controller = { taskCount: 1 }
+    if (change === 'native') f.nativeSettled = false
+    if (change === 'history') f.historySettled = false
+    await assert.rejects(
+      f.run(
+        { command: 'seal', boundary: 'a'.repeat(32), purpose: 'restart' },
+        permit
+      ),
+      /checkpoint mismatch/
+    )
+    assert.equal(f.writes.length, count)
+  }
+})
+
+test('wrong successor and unavailable diagnostics cannot unfreeze an uncertain lifecycle', async () => {
+  const h = lifecycleHarness(),
+    f = h.newDocument(1)
+  f.beforeSend = async (request) => {
+    if (request.msg === 'ppbd_custody_queue_read')
+      throw new Error('unknown read failure')
+  }
+  await assert.rejects(f.run({ command: 'arm' }), /unknown read failure/)
+  assert.equal(f.reads.length, 1)
+  assert.equal(f.native.ready(), false)
+  f.beforeSend = undefined
+  const other = h.newDocument(2)
+  await assert.rejects(other.run({ command: 'arm' }), /owner changed/)
+  assert.equal(other.native.ready(), false)
+  assert.equal(h.calls.length, 0)
+  await f.run({ command: 'reconcile' })
+  assert.equal(f.native.ready(), true)
+})
+
+test('a rejected lifecycle cannot leave native admission open behind a frozen checkpoint writer', async () => {
+  const h = lifecycleHarness(),
+    f = h.newDocument(1)
+  await f.run({ command: 'arm' })
+  assert.equal(f.native.ready(), true)
+  const count = f.writes.length
+  await assert.rejects(f.run({ command: 'arm' }), /ownership changed/)
+  assert.equal(f.writes.length, count)
+  assert.equal(f.held, true)
+  assert.equal(f.native.ready(), false)
+  assert.equal(f.exports.snapshot().held, true)
+  assert.throws(
+    () => f.native.capture(0, h.store.result[0], () => true),
+    /drift/
+  )
+})
+
+test('sealed exports are refused before invoking a producer or saving another copy', async () => {
+  const h = lifecycleHarness(),
+    f = h.newDocument(1)
+  await f.run({ command: 'arm' })
+  await f.finish(0)
+  await f.run({ command: 'seal', boundary: 'a'.repeat(32), purpose: 'restart' })
+  let invoked = false
+  await assert.rejects(
+    f.exports.track(async () => {
+      invoked = true
+    }),
+    /budget exhausted or failed/
+  )
+  assert.equal(invoked, false)
+  assert.equal(f.native.ready(), false)
+  assert.equal(h.calls.length, 0)
+})
+
+test('concurrent commands consume one permit, and worker replacement preserves read-only recovery', async () => {
+  const h = lifecycleHarness(),
+    f = h.newDocument(1)
+  let release, entered
+  const waiting = new Promise((resolve) => {
+    entered = resolve
+  })
+  f.beforeSend = async (request) => {
+    if (request.msg === 'ppbd_custody_queue_read') {
+      entered()
+      await new Promise((resolve) => {
+        release = resolve
+      })
+      throw new Error('synthetic unavailable read')
+    }
+  }
+  const permit = await f.permit()
+  const first = f.run({ command: 'arm' }, permit)
+  await waiting
+  await assert.rejects(f.run({ command: 'arm' }, permit), /busy/)
+  release()
+  await assert.rejects(first, /unavailable read/)
+  h.restart()
+  f.beforeSend = undefined
+  await f.run({ command: 'reconcile' })
+  assert.equal(f.native.ready(), true)
+  assert.equal(f.writes.filter((msg) => msg === 'ppbd_custody_queue').length, 1)
+  await assert.rejects(f.run({ command: 'arm' }, permit), /checkpoint mismatch/)
+})
+
 /** 实际 worker 入口、事务和协议；不使用真实浏览器、网络或生产文件。 */
 function harness() {
   const h = {

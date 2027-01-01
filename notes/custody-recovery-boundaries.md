@@ -36,8 +36,35 @@ never reuses the copy id. Its recovery digest remains in the private attempt
 record. A new attempt can later save a distinct copy for the same exact position.
 Unknown/conflicting receipts, active saves and uncommitted recovery records hold.
 
-The native activation/adoption/retirement orchestration, unplanned-startup retry
-reconciliation, archive collector and disk controls must be integrated and tested
-before deployment. No pending-file protection is relaxed by this source change.
+The isolated-world `__PBD_AUTOMATION_CUSTODY_CHECKPOINT__(purpose)` reads either
+a pending restart checkpoint or a fully completed retirement checkpoint. The
+existing batch checkpoint API still requires pending work. Native bitmap writes
+must have committed, with no queued write or persistence failure, alongside the
+existing history and local handoff barriers.
+New result chunks also wait for strict transaction completion. A later abort or
+unknown write failure cannot publish task metadata, and an irreducibly oversized
+single record fails without an empty-chunk retry loop.
+
+`__PBD_AUTOMATION_CUSTODY_COMMAND__({operation, checkpoint})` consumes the existing
+single-use command token. `checkpoint` contains exactly `taskId`, `digest`,
+`total`, `completed`, `queueIdentity`, `bits`, `token` and `url` from that read.
+Operations are `{command: 'arm'}`, `{command: 'seal', boundary, purpose}` and
+`{command: 'adopt', boundary, digest}`. Boundary IDs are fresh 32-digit hex values;
+the host must preserve its intent before dispatch. These operations neither
+start downloads nor navigate or restart the browser.
+
+Native checkpoint writers and all export producers freeze before dispatch. The
+worker proves the actual browser document's queue ownership through a separate
+read. A lost acknowledgement automatically enters bounded read-only verification;
+it never repeats the write. If that read budget is exhausted, a fresh permit with
+`{command: 'reconcile'}` reads the same retained intent. Exact bitmap, membership,
+settings, preparation, native/history writes and document changes still hold.
+Only verified activation/adoption releases the barriers. A seal remains frozen.
+An unrelated failed save or persistence error cannot be cleared by this recovery.
+
+The host lifecycle orchestration, verified native task retirement (a retirement
+seal alone does not delete it), unplanned-startup retry reconciliation, archive
+collector and disk controls must still be integrated and tested before deployment.
+No pending-file protection is relaxed by this source change.
 Do not downgrade a profile containing this database to a version-2-only worker;
 the release rollback must preserve new records and use a compatible worker.

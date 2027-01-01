@@ -344,6 +344,8 @@ export class CustodyWorker {
       }
       if (request.msg === 'ppbd_custody_queue')
         return this.journal.bindQueue(request.identity, owner)
+      if (request.msg === 'ppbd_custody_queue_read')
+        return this.journal.ownedQueue(request.identity, owner)
       if (request.msg === 'ppbd_custody_begin') {
         requireCustody(
           typeof request.attempt === 'string' &&
