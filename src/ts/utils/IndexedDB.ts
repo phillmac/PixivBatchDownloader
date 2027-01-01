@@ -29,25 +29,20 @@ class IndexedDB {
     })
   }
 
+  /** 新记录只有在完整事务提交后才可被当作持久断点；请求成功后仍可能中止。 */
   public async add(storeNames: string, data: object) {
-    return new Promise((resolve, reject) => {
+    return new Promise<void>((resolve, reject) => {
       if (this.db === undefined) {
         reject('Database is not defined')
         return
       }
-      const r = this.db
-        .transaction(storeNames, 'readwrite')
-        .objectStore(storeNames)
-        .add(data)
-
-      r.onsuccess = (ev) => {
-        resolve(ev)
-      }
-      r.onerror = (ev) => {
-        console.error(`add failed in ${storeNames}`, data)
-        console.trace()
-        reject(ev)
-      }
+      const transaction = this.db.transaction(storeNames, 'readwrite', {
+        durability: 'strict',
+      })
+      transaction.oncomplete = () => resolve()
+      transaction.onerror = (ev) => reject(ev)
+      transaction.onabort = (ev) => reject(ev)
+      transaction.objectStore(storeNames).add(data)
     })
   }
 

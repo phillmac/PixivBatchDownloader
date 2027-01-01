@@ -7,6 +7,7 @@ import {
   canonical,
   custodyDigest,
   hex,
+  isHex,
   requireCustody,
 } from './CustodyProtocol'
 import {
@@ -15,9 +16,19 @@ import {
   OutcomeReason,
   outcomeQueue,
   outcomeStatus,
+  QueueBoundary,
+  boundaryLimits,
+  outcomeFields,
+  validateBoundaryBits,
+  validateOutcomeOwner,
+  validateQueueBoundary,
 } from './QueueOutcomeProtocol'
 import type { QueueAttempt } from '../serviceWorker/QueueOutcomeJournal'
-import { saveCustodyCopy } from './CustodyProducer'
+import {
+  custodyProducerBudget,
+  saveCustodyCopy,
+  transientRead,
+} from './CustodyProducer'
 import { outcomeLimits } from './QueueOutcomeProtocol'
 import type { CopyIdentity } from './CustodyProtocol'
 import { exportCustody } from './ExportCustody'
@@ -26,6 +37,31 @@ import { exportCustody } from './ExportCustody'
 interface NativeOutcomeQueue {
   identity: OutcomeQueue
   document: string
+}
+
+/** 生命周期只携带已提交位图和有序摘要，不复制作品或历史列表。 */
+export interface NativeLifecycleCheckpoint {
+  taskId: number
+  digest: string
+  total: number
+  completed: number
+  queueIdentity: string
+  bits: string
+}
+
+/** 主机先记录单次意图；此接口不发出导航、下载或重启。 */
+export type NativeLifecycleRequest =
+  | { command: 'arm' }
+  | { command: 'seal'; boundary: string; purpose: QueueBoundary['purpose'] }
+  | { command: 'adopt'; boundary: string; digest: string }
+
+/** 不确定回执只保留一份待核对意图，后续只读恢复不能重发写命令。 */
+interface NativeLifecycleIntent {
+  request: NativeLifecycleRequest
+  checkpoint: NativeLifecycleCheckpoint
+  identity: OutcomeQueue
+  preparation?: string
+  acknowledgement: 'pending' | 'received' | 'unavailable'
 }
 
 /** 在任何异步请求之前捕获位置，所有后续写入仍核对原槽位和版本。 */
@@ -168,6 +204,20 @@ class NativeOutcomes {
   private handoffs = 0
   /** 不自动清除不确定写入，恢复必须读取已经提交的记录。 */
   private failed = false
+  /** 封口和不确定生命周期期间，原生与辅助生产者都不能继续。 */
+  private held = false
+  /** 每份文档只允许一个未核对生命周期命令。 */
+  private lifecycle?: NativeLifecycleIntent
+
+  /** 原生写屏障已冻结后出现任何失败，都不能留下仍可启动的生产者。 */
+  holdLifecycleFailure() {
+    this.held = true
+    try {
+      exportCustody.hold()
+    } catch {
+      // 导出屏障先冻结再报告繁忙或失败；保留最初错误和所有现有载荷。
+    }
+  }
 
   /** 不导出作品、路径、文件名或单份副本身份。 */
   snapshot() {
@@ -178,6 +228,8 @@ class NativeOutcomes {
       task: this.active?.identity.task,
       pendingWrites: this.writes + this.handoffs + exports.pendingWrites,
       failed: this.failed || exports.failed,
+      held: this.held,
+      lifecycle: this.lifecycle?.request.command ?? null,
       exports,
     }
   }
@@ -187,6 +239,7 @@ class NativeOutcomes {
     const exports = exportCustody.snapshot()
     return (
       !this.failed &&
+      !this.held &&
       !exports.failed &&
       (exports.mode === 'manual' ||
         (exports.mode === 'managed' &&
@@ -209,7 +262,7 @@ class NativeOutcomes {
   }
 
   /** 写命令不重试；事务回执不确定时保留持久意图并暂停。 */
-  private async write(request: Record<string, unknown>) {
+  private async write(request: Record<string, unknown>, recordFailure = true) {
     this.writes++
     let timer: number | undefined
     try {
@@ -223,7 +276,7 @@ class NativeOutcomes {
         }),
       ])
     } catch (error) {
-      this.failed = true
+      if (recordFailure) this.failed = true
       throw error
     } finally {
       window.clearTimeout(timer)
@@ -232,52 +285,222 @@ class NativeOutcomes {
   }
 
   /** 仅为新队列绑定；已有部分队列必须先走显式的恢复核对，不能伪造旧结果。 */
-  async arm(
-    checkpoint: {
-      taskId: number
-      digest: string
-      total: number
-      completed: number
-      queueIdentity: string
-    },
+  arm(
+    checkpoint: Omit<NativeLifecycleCheckpoint, 'bits'>,
     current: () => boolean
   ) {
-    await exportCustody.prepare()
-    requireCustody(
-      current() &&
-        checkpoint.completed === 0 &&
-        !this.failed &&
-        this.writes === 0 &&
-        this.handoffs === 0,
-      'outcome activation requires a fresh stable checkpoint'
+    return this.transition(
+      { command: 'arm' },
+      { ...checkpoint, bits: '0'.repeat(checkpoint.total) },
+      current
     )
+  }
+
+  /** 生命周期读取共享有限消息预算；未知错误、身份或内容不一致不重试。 */
+  private async lifecycleRead(request: Record<string, unknown>) {
+    for (let attempt = 0; ; attempt++) {
+      let timer: number | undefined
+      try {
+        return await Promise.race([
+          browser.runtime.sendMessage(request),
+          new Promise<never>((_, reject) => {
+            timer = window.setTimeout(
+              () => reject(new Error('Local custody read timed out')),
+              custodyProducerBudget.readMs
+            )
+          }),
+        ])
+      } catch (error) {
+        if (
+          !transientRead(error) ||
+          attempt >= custodyProducerBudget.transientReads
+        )
+          throw error
+      } finally {
+        window.clearTimeout(timer)
+      }
+    }
+  }
+
+  /** 冻结生产者后只发一次持久命令；回执丢失后自动改为读取已提交状态。 */
+  async transition(
+    request: NativeLifecycleRequest,
+    checkpoint: NativeLifecycleCheckpoint,
+    current: () => boolean | Promise<boolean>
+  ) {
     const identity = outcomeQueue(
       checkpoint.taskId,
       checkpoint.digest,
       checkpoint.total
     )
-    const document = checkpoint.queueIdentity
-    requireCustody(
-      !this.active ||
-        canonical(this.active) === canonical({ identity, document }),
-      'native outcome queue already bound'
-    )
-    const response = await this.write({
-      msg: 'ppbd_custody_queue',
+    validateBoundaryBits(
       identity,
-      document,
-    })
-    requireCustody(
-      response &&
-        typeof response === 'object' &&
-        canonical((response as { identity: OutcomeQueue }).identity) ===
-          canonical(identity) &&
-        current(),
-      'outcome activation acknowledgement changed'
+      checkpoint.bits,
+      request.command === 'seal' ? request.purpose : 'restart'
     )
-    exportCustody.bindQueue(identity.queue, document)
-    this.active = { identity, document }
-    return this.snapshot()
+    requireCustody(
+      checkpoint.total <= boundaryLimits.positions &&
+        checkpoint.completed ===
+          [...checkpoint.bits].filter((bit) => bit === '1').length &&
+        checkpoint.queueIdentity === getAutomationQueueIdentity() &&
+        !this.lifecycle &&
+        !this.held &&
+        !this.failed &&
+        this.writes === 0 &&
+        this.handoffs === 0,
+      'native lifecycle boundary unavailable'
+    )
+    requireCustody(
+      request.command === 'seal'
+        ? this.active &&
+            canonical(this.active) ===
+              canonical({ identity, document: checkpoint.queueIdentity })
+        : !this.active,
+      'native lifecycle queue ownership changed'
+    )
+    if (request.command === 'arm')
+      requireCustody(
+        checkpoint.completed === 0,
+        'outcome activation requires a fresh stable checkpoint'
+      )
+    else
+      requireCustody(
+        isHex(request.boundary, 32) &&
+          (request.command !== 'adopt' || isHex(request.digest)),
+        'invalid lifecycle boundary'
+      )
+    this.held = true
+    exportCustody.hold()
+    const intent: NativeLifecycleIntent = {
+      request: { ...request },
+      checkpoint: { ...checkpoint },
+      identity,
+      acknowledgement: 'pending',
+    }
+    this.lifecycle = intent
+    intent.preparation = await exportCustody.prepare()
+    requireCustody(await current(), 'native lifecycle checkpoint changed')
+    const bound = {
+      document: checkpoint.queueIdentity,
+      preparation: intent.preparation,
+      bits: checkpoint.bits,
+    }
+    const message =
+      request.command === 'arm'
+        ? {
+            msg: 'ppbd_custody_queue',
+            identity,
+            document: checkpoint.queueIdentity,
+          }
+        : request.command === 'seal'
+          ? {
+              msg: 'ppbd_custody_boundary_seal',
+              ...bound,
+              identity,
+              boundary: request.boundary,
+              purpose: request.purpose,
+            }
+          : {
+              msg: 'ppbd_custody_boundary_adopt',
+              ...bound,
+              boundary: request.boundary,
+              digest: request.digest,
+            }
+    try {
+      await this.write(message, false)
+      intent.acknowledgement = 'received'
+    } catch {
+      intent.acknowledgement = 'unavailable'
+    }
+    return this.reconcileLifecycle(checkpoint, current)
+  }
+
+  /** 核对实际文档所有权和不可变封口；绝不根据回执或诊断重新执行写命令。 */
+  async reconcileLifecycle(
+    checkpoint: NativeLifecycleCheckpoint,
+    current: () => boolean | Promise<boolean>
+  ) {
+    const intent = this.lifecycle
+    requireCustody(
+      intent &&
+        this.held &&
+        !this.failed &&
+        this.writes === 0 &&
+        this.handoffs === 0 &&
+        canonical(intent.checkpoint) === canonical(checkpoint),
+      'missing or changed lifecycle intent'
+    )
+    const preparation = await exportCustody.prepare()
+    requireCustody(
+      preparation === intent.preparation && (await current()),
+      'native lifecycle preparation or checkpoint changed'
+    )
+    const { request, identity } = intent,
+      document = checkpoint.queueIdentity
+    let boundary: QueueBoundary | null = null
+    if (request.command !== 'arm') {
+      boundary = validateQueueBoundary(
+        await this.lifecycleRead({
+          msg: 'ppbd_custody_boundary_read',
+          boundary: request.boundary,
+          document,
+        })
+      )
+      requireCustody(
+        boundary.boundary === request.boundary &&
+          canonical(boundary.identity) === canonical(identity) &&
+          boundary.bits === checkpoint.bits &&
+          boundary.preparation === preparation &&
+          (request.command === 'seal'
+            ? boundary.owner.document === document &&
+              !boundary.adopted &&
+              boundary.purpose === request.purpose
+            : boundary.digest === request.digest &&
+              boundary.purpose === 'restart' &&
+              boundary.adopted?.document === document),
+        'native lifecycle boundary changed'
+      )
+    }
+    // worker 在读取时以浏览器提供的 tab/documentId 核对，不能伪造 content 文档号认领。
+    const row = outcomeFields(
+      await this.lifecycleRead({
+        msg: 'ppbd_custody_queue_read',
+        identity,
+        document,
+      }),
+      'closed,identity,owner,queue'
+    )
+    const owner = validateOutcomeOwner(row.owner)
+    requireCustody(
+      row.queue === identity.queue &&
+        canonical(row.identity) === canonical(identity) &&
+        owner.document === document &&
+        row.closed === (request.command === 'seal') &&
+        (await current()),
+      'native lifecycle queue changed'
+    )
+    if (boundary)
+      requireCustody(
+        canonical(owner) ===
+          canonical(
+            request.command === 'seal' ? boundary.owner : boundary.adopted
+          ),
+        'native lifecycle browser owner changed'
+      )
+    if (request.command !== 'seal') {
+      exportCustody.bindQueue(identity.queue, document)
+      this.active = { identity, document }
+      exportCustody.release()
+      this.held = false
+    }
+    this.lifecycle = undefined
+    return {
+      state:
+        request.command === 'seal' ? ('sealed' as const) : ('active' as const),
+      boundary,
+      acknowledgement: intent.acknowledgement,
+      custody: this.snapshot(),
+    }
   }
 
   /** 不读取全部历史；只验证当前槽位和预先绑定的队列。 */
@@ -293,6 +516,7 @@ class NativeOutcomes {
     }
     requireCustody(
       !this.failed &&
+        !this.held &&
         !exportCustody.snapshot().failed &&
         queue.document === getAutomationQueueIdentity() &&
         store.result[position] === result &&
@@ -318,6 +542,7 @@ class NativeOutcomes {
       () =>
         this.active === queue &&
         !this.failed &&
+        !this.held &&
         !exportCustody.snapshot().failed &&
         current() &&
         getAutomationQueueIdentity() === queue.document &&

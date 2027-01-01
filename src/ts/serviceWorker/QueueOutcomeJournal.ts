@@ -248,6 +248,21 @@ export class QueueOutcomeJournal extends CustodyJournal {
     )
   }
 
+  /** 丢失命令回执后只读核对实际所有者；缺失或其他文档均不能当作认领成功。 */
+  async ownedQueue(value: unknown, suppliedOwner: unknown) {
+    const identity = validateOutcomeQueue(value),
+      owner = validateOutcomeOwner(suppliedOwner)
+    return this.transaction<QueueRow>(
+      ['queues'],
+      'readonly',
+      (tx, done, read) => {
+        read(tx.objectStore('queues').get(identity.queue), (value) =>
+          done(queueRow(value, identity, owner))
+        )
+      }
+    )
+  }
+
   /** 在任何 GET 或历史跳过之前登记尝试；重发同一意图只读取原记录。 */
   async begin(
     value: unknown,

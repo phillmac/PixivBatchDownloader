@@ -30,6 +30,8 @@ export class ExportCustody {
   private bytes = 0
   /** 不确定写入和未知模式永不降级为传统覆盖保存。 */
   private failed = false
+  /** 生命周期封口期间禁止开始新的导出或生成载荷。 */
+  private held = false
   /** 第一次成功读取后固定模式，配置切换需要新的安全文档边界。 */
   private preparation: string | null | undefined
   /** 导出可以在原生队列建立之前发生；只关联已明确绑定的队列。 */
@@ -48,6 +50,7 @@ export class ExportCustody {
       pendingWrites: this.pending,
       pendingBytes: this.bytes,
       failed: this.failed,
+      held: this.held,
     }
   }
 
@@ -85,7 +88,9 @@ export class ExportCustody {
     const result = (async () => {
       try {
         requireCustody(
-          !this.failed && this.pending <= exportCustodyLimits.operations,
+          !this.failed &&
+            !this.held &&
+            this.pending <= exportCustodyLimits.operations,
           'export operation budget exhausted or failed'
         )
         return await this.bounded(operation, exportCustodyLimits.operationMs)
@@ -99,6 +104,24 @@ export class ExportCustody {
     // 事件系统不等待返回值；保持拒绝给显式调用方，同时避免未处理拒绝。
     void result.catch(() => {})
     return result
+  }
+
+  /** 同步冻结已空闲的导出屏障，不能通过等待掩盖正在生成的文件。 */
+  hold() {
+    this.held = true
+    requireCustody(
+      !this.failed && this.pending === 0,
+      'exports still pending or failed'
+    )
+  }
+
+  /** 只有已核对的生命周期认领才能重新开放生产者。 */
+  release() {
+    requireCustody(
+      this.held && !this.failed && this.pending === 0,
+      'export boundary changed'
+    )
+    this.held = false
   }
 
   /** 先读取持久准备标记；已知短暂读取故障使用共享且有限的重试预算。 */
