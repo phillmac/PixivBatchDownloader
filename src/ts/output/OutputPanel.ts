@@ -120,7 +120,8 @@ class OutputPanel {
   }
 
   // 输出内容
-  private output(data: OutputData) {
+  /** 过大的输出等待本地保存后再显示成功提示。 */
+  private async output(data: OutputData) {
     if (!data.content) {
       return toast.error(lang.transl('_没有数据可供使用'))
     }
@@ -137,7 +138,7 @@ class OutputPanel {
       })
       const url = URL.createObjectURL(file)
       const fileName = `output-${Tools.formatDateTimeInFilename()}.txt`
-      Utils.downloadFile(url, fileName)
+      await Utils.downloadFile(url, fileName, file)
 
       this.copyBtn.disabled = true
       msgBox.warning(lang.transl('_输出内容太多已经为你保存到文件'))

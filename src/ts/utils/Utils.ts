@@ -1,4 +1,5 @@
 import { setTimeoutWorker } from './SetTimeoutWorker'
+import { exportCustody } from '../download/ExportCustody'
 
 class Utils {
   // 不安全的字符，这里多数是控制字符，需要替换掉
@@ -178,18 +179,21 @@ class Utils {
     })
   }
 
-  // 通过创建 a 标签来下载文件
-  static downloadFile(url: string, fileName: string) {
-    const a = document.createElement('a')
-    a.href = url
-    a.download = fileName
-    a.click()
-
-    if (url.startsWith('blob')) {
-      setTimeout(() => {
-        URL.revokeObjectURL(url)
-      }, 200)
-    }
+  /** 普通页面保留锚点保存；受监督文档必须交接原 Blob，不从 URL 再取内容。 */
+  static downloadFile(url: string, fileName: string, blob?: Blob) {
+    const saved = exportCustody.save(blob, fileName, () => {
+      const a = document.createElement('a')
+      a.href = url
+      a.download = fileName
+      a.click()
+    })
+    void saved
+      .then(() => {
+        if (url.startsWith('blob'))
+          setTimeout(() => URL.revokeObjectURL(url), 200)
+      })
+      .catch(() => {})
+    return saved
   }
 
   // 判断当前页面是否属于 pixiv.net
@@ -328,6 +332,7 @@ class Utils {
   static async json2BlobSafe(data: any[]): Promise<
     {
       url: string
+      blob: Blob
       total: number
     }[]
   > {
@@ -336,6 +341,7 @@ class Utils {
 
     const result: {
       url: string
+      blob: Blob
       total: number
     }[] = []
 
@@ -378,6 +384,7 @@ class Utils {
         const url = URL.createObjectURL(blob)
         result.push({
           url,
+          blob,
           total,
         })
 

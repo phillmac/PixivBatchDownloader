@@ -3,6 +3,10 @@ import {
   CopyIntent,
   canonical,
   copyIntent,
+  copyOwnerId,
+  isAssetCopy,
+  custodyPreparationKey,
+  validatePreparation,
   copyPath,
   custodyDigest,
   isBrowserDocument,
@@ -78,6 +82,16 @@ export class CustodyWorker {
         typeof request.noReply === 'boolean',
       'missing producer binding'
     )
+    if (!isAssetCopy(intent.identity)) {
+      const stored = await browser.storage.local.get(custodyPreparationKey)
+      requireCustody(
+        validatePreparation(stored[custodyPreparationKey]) ===
+          intent.identity.preparation &&
+          request.document.split(':')[0] === intent.identity.document &&
+          request.noReply,
+        'export preparation or owner changed'
+      )
+    }
     const row: CustodyRow = {
       copy: intent.copy,
       intent,
@@ -87,7 +101,7 @@ export class CustodyWorker {
         ...owner,
         document: request.document,
         diagnostic: request.diagnostic,
-        id: `${intent.identity.work}_p${intent.identity.page}`,
+        id: copyOwnerId(intent.identity),
         noReply: request.noReply,
         blobURL: request.blobURL,
       },

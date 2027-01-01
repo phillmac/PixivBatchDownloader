@@ -601,7 +601,13 @@ class Resume {
           states: [...downloadStates.states] as DLStatesI,
         }
         // 如果此时本次任务已经完成，就不进行保存了
-        if (downloadStates.downloadedCount() === store.result.length) {
+        if (
+          downloadStates.downloadedCount() === store.result.length &&
+          !(
+            nativeOutcomes.snapshot().enabled &&
+            nativeOutcomes.snapshot().task === this.taskId
+          )
+        ) {
           this.needPutStates = false
           return
         }
@@ -641,15 +647,11 @@ class Resume {
     }
   }
 
-  /** 完成时清除原生任务；受监督的停止保留恢复数据与独立结果日志。 */
+  /** 受监督队列在完成和停止时都保留原生任务，等待监督器显式核对并退役。 */
   private async clearData(ev: string) {
-    // 托管 custody 队列停止时仍保留原生恢复数据；最终完成前各位置已经提交结果日志。
+    // 完成事件可能先于自动日志交接；不删除最后一份原生恢复数据。
     const custody = nativeOutcomes.snapshot()
-    if (
-      ev === EVT.list.downloadStop &&
-      custody.enabled &&
-      custody.task === this.taskId
-    ) {
+    if (custody.enabled && custody.task === this.taskId) {
       this.needPutStates = true
       return
     }

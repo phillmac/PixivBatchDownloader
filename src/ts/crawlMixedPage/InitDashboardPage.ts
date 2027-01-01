@@ -322,7 +322,8 @@ class InitDashboardPage extends InitPageBase {
   }
 
   /** 输出为 CSV 文件 */
-  private output() {
+  /** 等待完整 CSV 保存后再撤销 URL 或报告成功。 */
+  private async output() {
     if (this.exportList.length === 0) {
       const msg = lang.transl('_没有数据可供使用')
       msgBox.warning(msg)
@@ -390,8 +391,7 @@ class InitDashboardPage extends InitPageBase {
     const url = URL.createObjectURL(blob)
     const date = Tools.formatDateTimeInFilename()
     const fileName = `${lang.transl('_数据分析')} - ${this.exportScope} - ${date}.csv`
-    Utils.downloadFile(url, fileName)
-    URL.revokeObjectURL(url)
+    await Utils.downloadFile(url, fileName, blob)
 
     const msg = lang.transl('_导出成功') + `:<br>${fileName}`
     msgBox.success(msg)

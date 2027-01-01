@@ -1,7 +1,8 @@
 import { sha256 } from '@noble/hashes/sha2.js'
+import type { OutcomePosition } from './QueueOutcomeProtocol'
 
 /** 私有副本身份；与主机 ppbd_custody 的格式一致，不用于聚合诊断。 */
-export interface CopyIdentity {
+export interface AssetCopyIdentity {
   queue: string
   position: number
   work: string
@@ -11,6 +12,59 @@ export interface CopyIdentity {
   archive_key: string
   bytes: number
   sha256: string
+}
+
+/** 自动导出属于准备记录和真实文档，可选队列关联；不虚构作品或页码。 */
+export interface ExportAssociation {
+  scope: 'document' | 'queue'
+  preparation: string
+  document: string
+  queue?: string
+}
+
+/** 文档及队列级副产物使用同一个隔离副本协议。 */
+export interface ExportCopyIdentity extends ExportAssociation {
+  kind: 'auxiliary'
+  archive_key: string
+  bytes: number
+  sha256: string
+}
+
+/** 作品副本保持原格式，导出副本使用显式的范围。 */
+export type CopyIdentity = AssetCopyIdentity | ExportCopyIdentity
+
+/** 监督器在空白标签页边界准备主机目录后写入；缺省表示普通手动配置。 */
+export const custodyPreparationKey = 'ppbdCustodyPreparationV1'
+
+/** 私有准备摘要不替代主机锁、已加载代码或文档身份检查。 */
+export function validatePreparation(value: unknown): string | null {
+  if (value === undefined) return null
+  requireCustody(
+    value && typeof value === 'object' && !Array.isArray(value),
+    'invalid custody preparation'
+  )
+  const row = value as Record<string, unknown>
+  requireCustody(
+    Object.keys(row).sort().join(',') === 'preparation,schema' &&
+      row.schema === 1 &&
+      isHex(row.preparation),
+    'invalid custody preparation'
+  )
+  return row.preparation
+}
+
+/** 只在已验证的身份上区分作品和文档，不从文件名推断所属范围。 */
+export function isAssetCopy(
+  identity: CopyIdentity
+): identity is AssetCopyIdentity {
+  return !('scope' in identity)
+}
+
+/** 私有 worker 关联键；文档导出不能伪装成某个作品的成功。 */
+export function copyOwnerId(identity: CopyIdentity) {
+  return isAssetCopy(identity)
+    ? `${identity.work}_p${identity.page}`
+    : `document:${identity.document}`
 }
 
 /** 保存前必须提交的副本意图；每次重试使用新的 copy。 */
@@ -103,33 +157,65 @@ export function validateIdentity(value: unknown): CopyIdentity {
     'missing identity'
   )
   const row = value as Record<string, unknown>
-  requireCustody(
-    Object.keys(row).sort().join(',') ===
-      'archive_key,bytes,kind,page,position,queue,sha256,version,work',
-    'identity fields'
-  )
-  requireCustody(
-    isHex(row.queue) && isHex(row.version) && isHex(row.sha256),
-    'identity digest'
-  )
-  requireCustody(
-    Number.isSafeInteger(row.position) &&
-      Number(row.position) >= 0 &&
-      Number.isSafeInteger(row.page) &&
-      Number(row.page) >= 0,
-    'position or page'
-  )
-  requireCustody(
-    typeof row.work === 'string' && /^[1-9][0-9]{0,19}$/.test(row.work),
-    'work identity'
-  )
+  const artifact = 'scope' in row
+  let association: OutcomePosition | ExportAssociation
+  if (artifact) {
+    requireCustody(
+      (row.scope === 'document' || row.scope === 'queue') &&
+        Object.keys(row).sort().join(',') ===
+          (row.scope === 'queue'
+            ? 'archive_key,bytes,document,kind,preparation,queue,scope,sha256'
+            : 'archive_key,bytes,document,kind,preparation,scope,sha256') &&
+        isHex(row.preparation) &&
+        typeof row.document === 'string' &&
+        /^[0-9-]{1,160}$/.test(row.document) &&
+        (row.scope !== 'queue' || isHex(row.queue)) &&
+        row.kind === 'auxiliary',
+      'export identity fields'
+    )
+    association = {
+      scope: row.scope,
+      preparation: row.preparation,
+      document: row.document,
+    }
+    if (row.scope === 'queue') {
+      requireCustody(isHex(row.queue), 'export queue identity')
+      association.queue = row.queue
+    }
+  } else {
+    requireCustody(
+      Object.keys(row).sort().join(',') ===
+        'archive_key,bytes,kind,page,position,queue,sha256,version,work',
+      'identity fields'
+    )
+    requireCustody(isHex(row.queue) && isHex(row.version), 'identity digest')
+    requireCustody(
+      Number.isSafeInteger(row.position) &&
+        Number(row.position) >= 0 &&
+        Number.isSafeInteger(row.page) &&
+        Number(row.page) >= 0,
+      'position or page'
+    )
+    requireCustody(
+      typeof row.work === 'string' && /^[1-9][0-9]{0,19}$/.test(row.work),
+      'work identity'
+    )
+    association = {
+      queue: row.queue,
+      position: Number(row.position),
+      work: row.work,
+      page: Number(row.page),
+      version: row.version,
+    }
+  }
+  requireCustody(isHex(row.sha256), 'identity digest')
   requireCustody(
     row.kind === 'original' || row.kind === 'auxiliary',
     'copy role'
   )
   requireCustody(
     Number.isSafeInteger(row.bytes) &&
-      Number(row.bytes) > 0 &&
+      Number(row.bytes) >= (row.kind === 'original' ? 1 : 0) &&
       Number(row.bytes) <= custodyLimits.file,
     'file length'
   )
@@ -143,18 +229,14 @@ export function validateIdentity(value: unknown): CopyIdentity {
       /\.[a-zA-Z0-9]{1,10}$/.test(key),
     'unsafe archive key'
   )
-  // 以上逐字段检查后才允许将未知输入交给保存协议。
-  return {
-    queue: row.queue,
-    position: Number(row.position),
-    work: row.work,
-    page: Number(row.page),
-    version: row.version,
-    kind: row.kind,
+  const payload = {
     archive_key: key,
     bytes: Number(row.bytes),
     sha256: row.sha256,
   }
+  return 'scope' in association
+    ? { ...association, ...payload, kind: 'auxiliary' }
+    : { ...association, ...payload, kind: row.kind }
 }
 
 /** 每份副本保留单独目录，绝不从作品 id 或现有文件名推测可覆写位置。 */
@@ -180,7 +262,9 @@ export function copyPath(intent: CopyIntent) {
 /** 分块计算完整载荷 SHA-256；中止后不发保存命令，也不保留所有分块。 */
 export async function payloadDigest(blob: Blob, current: () => boolean) {
   requireCustody(
-    blob.size > 0 && blob.size <= custodyLimits.file,
+    Number.isSafeInteger(blob.size) &&
+      blob.size >= 0 &&
+      blob.size <= custodyLimits.file,
     'file length'
   )
   const hash = sha256.create()

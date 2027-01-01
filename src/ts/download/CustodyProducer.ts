@@ -1,5 +1,6 @@
 import {
   CopyIdentity,
+  ExportAssociation,
   canonical,
   copyIntent,
   custodyDigest,
@@ -24,7 +25,7 @@ export const custodyProducerBudget = Object.freeze({
 
 /** 每个生产者复用原生尝试的身份和写入屏障，不创建另一个下载控制器。 */
 export interface CustodyProducerBinding {
-  identity: OutcomePosition
+  identity: OutcomePosition | ExportAssociation
   document: string
   diagnostic: string
   current: () => boolean

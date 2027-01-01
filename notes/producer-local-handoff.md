@@ -24,10 +24,9 @@ settlement deadline. Native readiness includes the whole handoff, including
 payload hashing. At most 32 copies belong to one attempt; settled copies are
 durable records rather than an in-memory cache of payloads.
 
-Activation still requires the existing host supervisor's seal/ack pump, explicit
-document-replacement and per-position recovery, honest queue-level associations
-for automatic exports/logs, queue closure and final-cleanup crash tests, archive
-claims/version handling and measured disk limits. Empty auxiliary files still
-need an agreed host/worker protocol extension; the current protocol rejects them
-instead of inventing a saved outcome. Ordinary manual workflows remain unchanged.
+Automatic exports and empty auxiliary files are covered by
+`export-local-handoff.md`. Activation still requires wiring the existing host
+supervisor's seal/ack pump, explicit document-replacement and per-position recovery,
+queue closure/retirement, archive claims/version handling and measured disk limits.
+Ordinary manual workflows remain available on a verified unmanaged profile.
 No current production pending-file protection is relaxed by this component.

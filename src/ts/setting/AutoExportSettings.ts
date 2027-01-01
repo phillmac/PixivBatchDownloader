@@ -30,7 +30,7 @@ class AutoExportSettings {
         settings.autoExportSettings &&
         settings.autoExportSettingsStrategy === 'onSettingChange'
       ) {
-        exportSettings()
+        void exportSettings().catch(console.error)
       }
     })
   }
@@ -38,9 +38,11 @@ class AutoExportSettings {
   /** 安排下一次定时导出检查 */
   private scheduleTimedExportCheck(interval: number) {
     window.setTimeout(() => {
-      this.checkTimedExport().finally(() => {
-        this.scheduleTimedExportCheck(this.subsequentCheckInterval)
-      })
+      void this.checkTimedExport()
+        .catch(console.error)
+        .finally(() => {
+          this.scheduleTimedExportCheck(this.subsequentCheckInterval)
+        })
     }, interval)
   }
 
@@ -59,8 +61,7 @@ class AutoExportSettings {
     try {
       const data = await browser.storage.local.get(this.lastExportTimeStoreName)
       const lastExportTime = data[this.lastExportTimeStoreName] as
-        | number
-        | undefined
+        number | undefined
       const interval = settings.autoExportSettingsInterval * 60 * 60 * 1000
       if (!lastExportTime || Date.now() - lastExportTime >= interval) {
         await exportSettings()

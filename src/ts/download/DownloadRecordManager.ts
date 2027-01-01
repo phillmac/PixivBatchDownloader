@@ -64,7 +64,7 @@ class DownloadRecordManager {
     toast.success(lang.transl('_下载记录已清除'))
   }
 
-  // 导出下载记录
+  /** 导出下载记录；每个分块等待完整本地交接。 */
   private async exportRecord() {
     log.log(lang.transl('_导出下载记录'))
     toast.show(lang.transl('_导出下载记录'))
@@ -89,9 +89,10 @@ class DownloadRecordManager {
 
     const resultList = await Utils.json2BlobSafe(record)
     for (const result of resultList) {
-      Utils.downloadFile(
+      await Utils.downloadFile(
         result.url,
-        `record-total ${result.total}-${Tools.formatDateTimeInFilename()}.json`
+        `record-total ${result.total}-${Tools.formatDateTimeInFilename()}.json`,
+        result.blob
       )
     }
 

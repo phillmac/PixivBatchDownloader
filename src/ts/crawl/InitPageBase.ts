@@ -443,11 +443,12 @@ abstract class InitPageBase {
       if (settings.exportIDList) {
         const resultList = await Utils.json2BlobSafe(exportedIds)
         for (const result of resultList) {
-          Utils.downloadFile(
+          await Utils.downloadFile(
             result.url,
             `ID list-total ${
               result.total
-            }-from ${Tools.getPageTitle()}-${Tools.formatDateTimeInFilename()}.json`
+            }-from ${Tools.getPageTitle()}-${Tools.formatDateTimeInFilename()}.json`,
+            result.blob
           )
         }
 

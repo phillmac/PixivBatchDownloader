@@ -3,6 +3,7 @@ import {
   custodyDigest,
   custodyLimits,
   isBrowserDocument,
+  isAssetCopy,
   isHex,
   requireCustody,
 } from '../download/CustodyProtocol'
@@ -395,6 +396,10 @@ export class QueueOutcomeJournal extends CustodyJournal {
                   for (const valueRow of value) {
                     const copy = validateCustodyRow(valueRow),
                       id = copy.intent.identity
+                    requireCustody(
+                      isAssetCopy(id),
+                      'export cannot satisfy a queue position'
+                    )
                     const position = {
                       queue: id.queue,
                       position: id.position,

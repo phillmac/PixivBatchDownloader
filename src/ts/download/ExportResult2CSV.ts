@@ -8,6 +8,7 @@ import { fileName } from '../FileName'
 import { createCSV } from '../utils/CreateCSV'
 import { toast } from '../Toast'
 import { Utils } from '../utils/Utils'
+import { exportCustody } from './ExportCustody'
 
 // 定义字段信息
 interface Field {
@@ -21,7 +22,7 @@ interface Field {
 class ExportResult2CSV {
   constructor() {
     window.addEventListener(EVT.list.exportCSV, () => {
-      this.beforeCreate()
+      void exportCustody.track(() => this.beforeCreate())
     })
   }
 
@@ -118,7 +119,8 @@ class ExportResult2CSV {
     },
   ]
 
-  private beforeCreate() {
+  /** CSV 生成和保存共用已登记的异步屏障。 */
+  private async beforeCreate() {
     // 如果没有数据则不执行
     if (store.result.length === 0) {
       toast.error(lang.transl('_没有数据可供使用'))
@@ -129,10 +131,11 @@ class ExportResult2CSV {
     // 1：刷新页面后，断点续传恢复了保存的数据，此时只有 result 里有数据，resultMeta 没有数据。
     // 2: 如果在页面 A 进行了下载，resultMeta 保存的是页面 A 的数据。此时进入页面 B，恢复了 B 页面保存的任务，此时 resultMeta 里还是页面 A 的数据。
     // 所以还是使用 result 比较可靠，不易出问题。
-    this.create(store.result)
+    await this.create(store.result)
   }
 
-  private create(data: Result[]) {
+  /** 保留完整 CSV Blob，封存之前不报告导出成功。 */
+  private async create(data: Result[]) {
     const body: any[][] = [] // 内容数组
 
     // 标题数组
@@ -197,7 +200,7 @@ class ExportResult2CSV {
       Tools.getPageTitle()
     )}-${Tools.formatDateTimeInFilename(store.crawlCompleteTime)}.csv`
 
-    Utils.downloadFile(csvURL, csvName)
+    await Utils.downloadFile(csvURL, csvName, csv)
 
     toast.success(lang.transl('_导出成功'))
   }

@@ -77,11 +77,12 @@ class ExportBookmarkListAction extends BookmarkPageBatchActionBase<BookmarkResul
 
         const resultList = await Utils.json2BlobSafe(bookmarkDataList)
         for (const result of resultList) {
-          Utils.downloadFile(
+          await Utils.downloadFile(
             result.url,
             `Bookmark list-total ${
               result.total
-            }-from ${Tools.getPageTitle()}-${Tools.formatDateTimeInFilename()}.json`
+            }-from ${Tools.getPageTitle()}-${Tools.formatDateTimeInFilename()}.json`,
+            result.blob
           )
         }
 

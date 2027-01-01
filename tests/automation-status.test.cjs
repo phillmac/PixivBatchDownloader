@@ -1626,6 +1626,39 @@ test('managed custody stop preserves the exact native task for recovery', async 
   assert.equal(h.resume.taskId, 101)
 })
 
+test('managed final completion retains the native task and persists every completed bit', async () => {
+  const url = 'https://www.pixiv.net/en/users/1'
+  const meta = {
+    id: 101,
+    url,
+    URLWhenCrawlStart: url,
+    part: 1,
+    date: new Date(),
+    stateSummary: { total: 2, completed: 1, pending: 1, inProgress: 0 },
+  }
+  const h = createResumeHarness({
+    url,
+    custodyTask: 101,
+    metaByUrl: { [url]: meta },
+    statesById: { 101: { id: 101, states: [1, -1] } },
+    dataById: { 1010: { id: 1010, data: [{ id: '1' }, { id: '2' }] } },
+  })
+  await h.resume.ready
+  h.resume.taskId = 101
+  h.resume.currentMeta = meta
+  h.store.result = [{ id: '1' }, { id: '2' }]
+  h.downloadStates.states = [1, 1]
+  await h.resume.clearData('downloadComplete')
+  assert.equal(h.dataById.has(1010), true)
+  assert.equal(h.resume.taskId, 101)
+  assert.deepEqual(h.statesById.get(101).states, [1, -1])
+  for (const callback of h.intervalCallbacks) callback()
+  for (let n = 0; n < 20; n++) await Promise.resolve()
+  assert.deepEqual([...h.statesById.get(101).states], [1, 1])
+  assert.equal(h.metaByUrl.get(url).stateSummary.completed, 2)
+  assert.equal(h.dataById.has(1010), true)
+})
+
 test('late settled skip re-arms native checkpoint persistence after an earlier timer consumed skipDownload', async () => {
   const url = 'https://www.pixiv.net/en/users/1'
   const meta = {

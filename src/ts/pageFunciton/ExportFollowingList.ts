@@ -218,6 +218,7 @@ class ExportFollowingList {
     this.reset()
   }
 
+  /** CSV 保存结束后才报告导出结果。 */
   private async exportCSV() {
     // 添加用户信息
     const data: string[][] = this.CSVData.map((item) => {
@@ -232,26 +233,31 @@ class ExportFollowingList {
 
     const csvName = Tools.getPageTitle()
 
-    Utils.downloadFile(csvURL, Utils.replaceUnsafeStr(csvName) + '.csv')
+    await Utils.downloadFile(
+      csvURL,
+      Utils.replaceUnsafeStr(csvName) + '.csv',
+      csv
+    )
   }
 
+  /** 保留各分块的 Blob，完成交接前不撤销 URL。 */
   private async exportJSON() {
     // 在一次测试里我导出了 4514 个用户，JSON 文件的体积是 25.45 MiB（已格式化），平均每个用户的数据为 5912 B
     // 当用户数量超过 80000 时，体积才会接近 500 MiB。保守估计这里限制为 50000
     // 如果超出限制，会产生多个 json 文件，需要全部下载
     const limit = this.JSONData.length > 50000
-    let urls: string[] = []
+    let parts: { url: string; blob: Blob }[] = []
     if (!limit) {
       const blob = Utils.json2Blob(this.JSONData)
       const url = URL.createObjectURL(blob)
-      urls.push(url)
+      parts.push({ url, blob })
     } else {
       const data = await Utils.json2BlobSafe(this.JSONData)
-      urls = data.map((item) => item.url)
+      parts = data
     }
 
     let part = 1
-    for (const url of urls) {
+    for (const { url, blob } of parts) {
       let partString = ''
       if (limit) {
         partString = `part ${part}-`
@@ -263,8 +269,7 @@ class ExportFollowingList {
         window.location.pathname,
         'users'
       )}-${partString}${Tools.formatDateTimeInFilename()}.json`
-      Utils.downloadFile(url, fileName)
-      URL.revokeObjectURL(url)
+      await Utils.downloadFile(url, fileName, blob)
       part++
     }
   }

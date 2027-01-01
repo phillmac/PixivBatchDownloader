@@ -4,6 +4,7 @@ import { fileName } from '../FileName'
 import { lang } from '../Language'
 import { Utils } from '../utils/Utils'
 import { toast } from '../Toast'
+import { exportCustody } from './ExportCustody'
 
 // 输出 lst 文件
 class ExportLST {
@@ -14,19 +15,21 @@ class ExportLST {
   private readonly separate = '?/' // 分隔符
   private readonly CRLF = '\r\n' // 换行符
 
+  /** 手动 LST 导出也参与文档交接屏障。 */
   private bindEvents() {
     window.addEventListener(
       'keydown',
       (ev) => {
         if (ev.altKey && ev.code === 'KeyL') {
-          this.createLst()
+          void exportCustody.track(() => this.createLst())
         }
       },
       false
     )
   }
 
-  private createLst() {
+  /** 不从链接重取内容，直接交接生成的 LST Blob。 */
+  private async createLst() {
     if (store.result.length === 0) {
       toast.error(lang.transl('_没有可用的抓取结果'))
       return
@@ -42,7 +45,7 @@ class ExportLST {
     const url = URL.createObjectURL(blob)
     const name = Tools.getPageTitle() + '.lst'
 
-    Utils.downloadFile(url, name)
+    await Utils.downloadFile(url, name, blob)
   }
 }
 
