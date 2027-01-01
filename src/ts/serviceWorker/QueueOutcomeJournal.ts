@@ -263,6 +263,20 @@ export class QueueOutcomeJournal extends CustodyJournal {
     )
   }
 
+  /** 恢复授权内区分未登记队列与损坏记录；缺失只返回 null，不创建或认领。 */
+  async inspectQueue(value: unknown) {
+    const identity = validateOutcomeQueue(value)
+    return this.transaction<QueueRow | null>(
+      ['queues'],
+      'readonly',
+      (tx, done, read) => {
+        read(tx.objectStore('queues').get(identity.queue), (value) =>
+          done(value === undefined ? null : queueRow(value, identity))
+        )
+      }
+    )
+  }
+
   /** 在任何 GET 或历史跳过之前登记尝试；重发同一意图只读取原记录。 */
   async begin(
     value: unknown,

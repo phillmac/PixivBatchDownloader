@@ -2224,7 +2224,7 @@ test('canonical protocol has ASCII escaping and fixed identity fields; rejects u
 })
 
 /** 实际 worker 消息和数据库；为独立测试创建全新合成队列。 */
-async function outcomeHarness(total = 80) {
+async function outcomeHarness(total = 80, registered = true) {
   const h = harness()
   const protocol = h.load('download/QueueOutcomeProtocol.ts')
   h.queue = protocol.outcomeQueue(101, 'a'.repeat(64), total)
@@ -2233,11 +2233,12 @@ async function outcomeHarness(total = 80) {
     const { queue, position, work, page, version } = h.identity
     return { queue, position, work, page, version }
   }
-  await h.send({
-    msg: 'ppbd_custody_queue',
-    identity: h.queue,
-    document: '123-456:7',
-  })
+  if (registered)
+    await h.send({
+      msg: 'ppbd_custody_queue',
+      identity: h.queue,
+      document: '123-456:7',
+    })
   h.begin = (n = 1, changed = {}) =>
     h.send({
       msg: 'ppbd_custody_begin',
@@ -2265,8 +2266,8 @@ async function outcomeHarness(total = 80) {
 }
 
 /** 恢复只切换已封口队列所有者；离线保存仍走真实 worker 与持久事务。 */
-async function boundaryHarness(total = 3) {
-  const h = await outcomeHarness(total)
+async function boundaryHarness(total = 3, registered = true) {
+  const h = await outcomeHarness(total, registered)
   h.document = '123-456:7'
   h.boundaryId = 0
   h.boundary = () => (++h.boundaryId).toString(16).padStart(32, '0')
@@ -2372,6 +2373,62 @@ function authorizeRecovery(h, bits, identity = h.queue) {
       sender
     )
 }
+
+test('startup reads an absent registration and arms a fresh queue while retaining the recovery fence', async () => {
+  const h = await boundaryHarness(3, false)
+  authorizeRecovery(h, '000')
+  const writes = h.writes
+  assert.equal(await h.recover('queue'), null)
+  assert.equal(h.writes, writes)
+  await h.send({
+    msg: 'ppbd_custody_queue',
+    identity: h.queue,
+    document: h.document,
+  })
+  assert.equal((await h.recover('queue')).owner.document, h.document)
+  await assert.rejects(h.beginAt(0, 1), /holds/)
+  h.recovery = undefined // The host must verify absence of old copies/outcomes and activation first.
+  await h.beginAt(0, 1)
+  assert.equal(h.calls.length, 0)
+})
+
+test('startup fresh registration cannot take an existing queue from its original owner', async () => {
+  const h = await boundaryHarness()
+  authorizeRecovery(h, '000')
+  const before = await h.recover('queue')
+  await assert.rejects(
+    h.send({
+      msg: 'ppbd_custody_queue',
+      identity: h.queue,
+      document: h.document,
+    }),
+    /owner changed/
+  )
+  assert.equal(JSON.stringify(await h.recover('queue')), JSON.stringify(before))
+  h.recovery.source.document = '999:0'
+  h.recoveryDigest = h.protocol.custodyDigest(h.recovery)
+  await assert.rejects(h.recover('queue'), /queue owner changed/)
+  assert.equal(h.calls.length, 0)
+})
+
+test('startup fresh registration rejects any completed position or changed ordered membership', async () => {
+  for (const changed of ['bits', 'identity']) {
+    const h = await boundaryHarness(3, false)
+    authorizeRecovery(h, changed === 'bits' ? '100' : '000')
+    const identity =
+      changed === 'identity'
+        ? h
+            .load('download/QueueOutcomeProtocol.ts')
+            .outcomeQueue(101, 'b'.repeat(64), 3)
+        : h.queue
+    await assert.rejects(
+      h.send({ msg: 'ppbd_custody_queue', identity, document: h.document }),
+      /holds/
+    )
+    assert.equal(await h.recover('queue'), null)
+    assert.equal(h.calls.length, 0)
+  }
+})
 
 test('startup closes a pending pre-GET attempt, preserves exact bits and requires separate adoption', async () => {
   const h = await boundaryHarness()

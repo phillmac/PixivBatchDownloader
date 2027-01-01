@@ -356,7 +356,7 @@ export class CustodyWorker {
     return recovery
   }
 
-  /** 恢复期间冻结普通写操作；只允许授权的新文档一次认领同一封口。 */
+  /** 恢复期间冻结普通写操作；新文档只能认领封口或登记尚未开始的新队列。 */
   private async guardRecovery(
     request: Record<string, unknown>,
     sender: browser.Runtime.MessageSender
@@ -376,12 +376,15 @@ export class CustodyWorker {
     if (!recovery) return
     const owner = { ...this.sender(sender), document: request.document }
     requireCustody(
-      request.msg === 'ppbd_custody_boundary_adopt' &&
-        recovery.identity &&
-        request.boundary === recovery.boundary &&
-        request.bits === recovery.bits &&
-        request.preparation === recovery.preparation &&
-        canonical(owner) === canonical(recovery.target),
+      recovery.identity &&
+        canonical(owner) === canonical(recovery.target) &&
+        ((request.msg === 'ppbd_custody_boundary_adopt' &&
+          request.boundary === recovery.boundary &&
+          request.bits === recovery.bits &&
+          request.preparation === recovery.preparation) ||
+          (request.msg === 'ppbd_custody_queue' &&
+            recovery.bits === '0'.repeat(recovery.identity.total) &&
+            canonical(request.identity) === canonical(recovery.identity))),
       'startup recovery holds ordinary mutations'
     )
   }
@@ -394,6 +397,7 @@ export class CustodyWorker {
     requireCustody(
       [
         'read',
+        'queue',
         'attempt',
         'reconcile',
         'acknowledge',
@@ -414,7 +418,18 @@ export class CustodyWorker {
       'startup recovery authority changed or save pending'
     )
     let result: unknown
-    if (request.operation === 'seal') {
+    if (request.operation === 'queue') {
+      requireCustody(recovery.identity, 'no recovery queue')
+      const row = await this.journal.inspectQueue(recovery.identity)
+      requireCustody(
+        !row ||
+          [canonical(recovery.source), canonical(recovery.target)].includes(
+            canonical(row.owner)
+          ),
+        'recovery queue owner changed'
+      )
+      result = row
+    } else if (request.operation === 'seal') {
       requireCustody(recovery.identity && recovery.bits, 'no recovery queue')
       result = await this.journal.sealBoundary(
         recovery.boundary,

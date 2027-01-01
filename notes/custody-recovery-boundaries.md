@@ -92,11 +92,18 @@ original owner, actual successor document, exact native identity/bitmap and one
 boundary ID. It is not evidence of process exclusion by itself.
 
 `ppbd_custody_recover` accepts only bounded reads and metadata reconciliation of
-existing records: `read`, `attempt`, `reconcile`, `acknowledge`, `release`,
+existing records: `read`, `queue`, `attempt`, `reconcile`, `acknowledge`, `release`,
 `retain_retry`, `outcome` and `seal`. Each request binds the authority digest and
 successor `actorDocument`; copy operations retain the original `document` binding.
 The worker rechecks the authority after each operation. Ordinary mutations are
-fenced while it exists, except adoption of its exact seal by that successor.
+fenced while it exists, except adoption of its exact seal by that successor or
+fresh registration of its exact all-pending queue. Registration still cannot
+take an existing queue from the original owner. The bounded `queue` read
+distinguishes a provably absent registration from a malformed or foreign record.
+If a crash preceded registration, the host must first account for exports and
+prove no attempts exist, then use the normal single-use native arm command.
+The recovery fence continues blocking attempts and saves until the host verifies
+activation and removes its authority.
 No recovery operation issues a GET, browser save, callback to a replacement
 producer, import, navigation or start. Original copy and attempt owners remain
 unchanged. A pending attempt can become `unresolved/recovered-interruption` only
