@@ -3,6 +3,7 @@ import { DonwloadSuccessData } from './DownloadType'
 import { downloadRecord } from './DownloadRecord'
 import { saveWorkMeta } from './SaveWorkMeta'
 import { saveWorkDescription } from './SaveWorkDescription'
+import { captureWorkSidecar } from './WorkSidecarSource'
 
 /** 复用原生副产物和历史模块；所有必要的异步步骤结束后才允许推进原生位置。 */
 export async function completeDownload(
@@ -16,9 +17,10 @@ export async function completeDownload(
       throw new Error('Download completion ownership changed')
   }
   check()
-  await saveWorkMeta.saveFor(result, check, run)
+  const sidecar = captureWorkSidecar(result)
+  await saveWorkMeta.saveFor(sidecar, check, run)
   check()
-  await saveWorkDescription.saveFor(result, check, run)
+  await saveWorkDescription.saveFor(sidecar, check, run)
   check()
   await downloadRecord.commitResult(result, data.diagnosticId)
   check()

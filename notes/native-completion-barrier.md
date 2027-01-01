@@ -16,10 +16,15 @@ from replaced tasks cannot pause the new run, and sidecar promises are scoped to
 their owning run. History also handles the existing Pixivision upload-date format
 without changing the stored format for ordinary Pixiv originals.
 
-Auxiliary producers use the exact result supplied by the controller. Concurrent
-pages share a pending submission for the same work version; a failed submission
-does not enter the completed cache. Metadata awaits both selected formats. The
-existing ordinary auxiliary sender now propagates message submission failures.
+Before asynchronous submission, the completion routine captures the matching
+work-level metadata source. Restored queues without metadata use the first
+matching version in their retained order. Both auxiliary producers use that same
+snapshot, so a later page finishing first cannot change names, JSON or description
+content. Matching includes work, type, upload date and the page-normalised original
+path; a different version cannot supply the sidecar. Concurrent pages share a
+pending submission for the same work version; a failed submission does not enter
+the completed cache. Metadata awaits both selected formats. The existing ordinary
+auxiliary sender now propagates message submission failures.
 
 This is a native integration step, not proof of safe local custody. The legacy
 worker's auxiliary message reply is not browser completion or a host seal. Native

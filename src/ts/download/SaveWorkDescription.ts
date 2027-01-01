@@ -10,6 +10,7 @@ import { log } from '../Log'
 import { toast } from '../Toast'
 import { SendDownload } from './SendDownload'
 import { nameRuleManager } from '../setting/NameRuleManager'
+import { workSidecarKey } from './WorkSidecarSource'
 
 // 为每个作品创建一个 txt 文件，保存这个作品的简介
 class SaveWorkDescription {
@@ -69,12 +70,7 @@ class SaveWorkDescription {
   /** 原生控制器等待副产物提交；失败不登记完成，后续恢复保留明确的未完成位置。 */
   public async saveFor(data: Result, check: () => void, run = '') {
     check()
-    const key = JSON.stringify([
-      run,
-      data.idNum,
-      data.uploadDate,
-      data.original.substring(0, data.original.lastIndexOf('/')),
-    ])
+    const key = JSON.stringify([run, workSidecarKey(data)])
     if (this.savedIds.has(key)) return
     let pending = this.pending.get(key)
     if (!pending) {
@@ -90,7 +86,7 @@ class SaveWorkDescription {
     }
   }
 
-  /** 使用控制器传入的确切作品版本，不从可能已替换的队列重新查找。 */
+  /** 使用完成屏障固定的作品级快照，不随页面完成顺序或后续队列替换改变。 */
   private async saveOne(data: Result, check: () => void) {
     if (!settings.saveWorkDescription || !settings.saveEachDescription) {
       return

@@ -5,6 +5,7 @@ import { settings } from '../setting/Settings'
 import { Utils } from '../utils/Utils'
 import { Tools } from '../Tools'
 import { SendDownload } from './SendDownload'
+import { workSidecarKey } from './WorkSidecarSource'
 
 // 为每个作品创建一个单独的文件，保存这个作品的元数据
 class SaveWorkMeta {
@@ -70,12 +71,7 @@ class SaveWorkMeta {
   /** 原生控制器等待副产物提交；失败不登记完成，后续恢复保留明确的未完成位置。 */
   public async saveFor(data: Result, check: () => void, run = '') {
     check()
-    const key = JSON.stringify([
-      run,
-      data.idNum,
-      data.uploadDate,
-      data.original.substring(0, data.original.lastIndexOf('/')),
-    ])
+    const key = JSON.stringify([run, workSidecarKey(data)])
     if (this.savedIds.has(key)) return
     let pending = this.pending.get(key)
     if (!pending) {
@@ -91,7 +87,7 @@ class SaveWorkMeta {
     }
   }
 
-  /** 使用控制器传入的确切作品版本，不从可能已替换的队列重新查找。 */
+  /** 使用完成屏障固定的作品级快照，不随页面完成顺序或后续队列替换改变。 */
   private async saveMeta(data: Result, check: () => void) {
     // 如果所有类型的作品都不需要保存元数据
     if (

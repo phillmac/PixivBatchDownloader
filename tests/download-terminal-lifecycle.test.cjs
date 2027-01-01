@@ -43,7 +43,7 @@ function harness() {
     sleeps: [],
     stored: { batchNo: {}, idList: {} },
     states: { busy: true, downloading: true },
-    store: { result: [{ id: 'work', type: 2, index: 0 }] },
+    store: { result: [{ id: 'work', type: 2, index: 0 }], resultMeta: [] },
     settings: { imageSize: 'original', ugoiraSaveAsWebP: true },
     now: 0,
   }
@@ -211,6 +211,7 @@ function harness() {
     window,
     Date,
     TextEncoder,
+    structuredClone,
     Blob,
     AbortController,
     URL: {
