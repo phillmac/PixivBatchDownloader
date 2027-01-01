@@ -9,7 +9,7 @@ import {
   isHex,
   requireCustody,
 } from '../download/CustodyProtocol'
-import { CustodyRow } from './CustodyJournal'
+import { CustodyRow, handoffRecord, hasLocalHandoff } from './CustodyJournal'
 import { QueueOutcomeJournal } from './QueueOutcomeJournal'
 import { OutcomeReason } from '../download/QueueOutcomeProtocol'
 
@@ -136,7 +136,7 @@ export class CustodyWorker {
     sender: browser.Runtime.MessageSender
   ) {
     const row = this.bound(await this.row(request), request, sender)
-    if (row.state === 'acknowledged' || this.creating.has(row.copy)) return row
+    if (hasLocalHandoff(row.state) || this.creating.has(row.copy)) return row
     if (row.reason === 'ambiguous' || row.reason === 'wrong-file') return row
     const path = copyPath(row.intent)
     const items = await browser.downloads.search(
@@ -168,7 +168,7 @@ export class CustodyWorker {
       this.bound(current, request, sender)
       // 异步查询不能清除期间提交的确认、身份冲突或歧义。
       if (
-        current.state === 'acknowledged' ||
+        hasLocalHandoff(current.state) ||
         current.reason === 'ambiguous' ||
         current.reason === 'wrong-file'
       )
@@ -199,7 +199,7 @@ export class CustodyWorker {
     const committed = await this.journal.update(row.copy, (current) => {
       this.bound(current, request, sender)
       requireCustody(
-        current.state === 'complete' || current.state === 'acknowledged',
+        current.state === 'complete' || hasLocalHandoff(current.state),
         'browser save incomplete'
       )
       requireCustody(
@@ -207,7 +207,9 @@ export class CustodyWorker {
           current.readyDigest === readyDigest,
         'handoff changed'
       )
-      return { ...current, state: 'acknowledged', readyDigest }
+      return current.state === 'released'
+        ? current
+        : { ...current, state: 'acknowledged', readyDigest }
     })
     // 不复用旧的 onChanged 成功分支：浏览器完成只证明需要主机检查。
     // 提交期间页面可能已替换；浏览器必须只把确认交给原始顶层文档。
@@ -230,6 +232,23 @@ export class CustodyWorker {
       target
     )
     return committed
+  }
+
+  /** 主机已发布交接记录后结束轮询；丢失回复只能读取确认，不再保存文件。 */
+  private async release(
+    request: Record<string, unknown>,
+    sender: browser.Runtime.MessageSender
+  ) {
+    const row = this.bound(await this.row(request), request, sender)
+    return this.journal.update(row.copy, (current) => {
+      this.bound(current, request, sender)
+      const handoffDigest = custodyDigest(handoffRecord(current))
+      requireCustody(
+        request.handoffDigest === handoffDigest,
+        'archive release changed'
+      )
+      return { ...current, state: 'released', handoffDigest }
+    })
   }
 
   /** 私有监督通道。没有匹配消息时不打开数据库或改变传统下载行为。 */
@@ -288,14 +307,21 @@ export class CustodyWorker {
         return this.reconcile(request, sender)
       if (request.msg === 'ppbd_custody_acknowledge')
         return this.acknowledge(request, sender)
+      if (request.msg === 'ppbd_custody_release')
+        return this.release(request, sender)
       if (request.msg === 'ppbd_custody_read')
         return this.bound(await this.row(request), request, sender)
-      if (request.msg === 'ppbd_custody_inspect') {
+      if (
+        request.msg === 'ppbd_custody_inspect' ||
+        request.msg === 'ppbd_custody_pending'
+      ) {
         requireCustody(
           request.after === undefined || typeof request.after === 'string',
           'invalid cursor'
         )
-        return this.journal.page(request.after)
+        return request.msg === 'ppbd_custody_pending'
+          ? this.journal.pending(request.after)
+          : this.journal.page(request.after)
       }
       throw new Error('Local custody: unsupported operation')
     })()

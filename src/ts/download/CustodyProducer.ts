@@ -7,7 +7,10 @@ import {
   payloadDigest,
   requireCustody,
 } from './CustodyProtocol'
-import { validateCustodyRow } from '../serviceWorker/CustodyJournal'
+import {
+  hasLocalHandoff,
+  validateCustodyRow,
+} from '../serviceWorker/CustodyJournal'
 import type { OutcomePosition } from './QueueOutcomeProtocol'
 
 /** 每份载荷只发一次保存；有限只读查询允许恢复丢失的主机确认通知。 */
@@ -109,7 +112,7 @@ export async function saveCustodyCopy(
   let transientReads = 0
   for (let poll = 0; ; poll++) {
     check()
-    if (row.state === 'acknowledged') {
+    if (hasLocalHandoff(row.state)) {
       URL.revokeObjectURL(blobURL)
       return row
     }
@@ -148,7 +151,7 @@ export async function saveCustodyCopy(
       performance.now() < deadline,
       'local handoff budget exhausted'
     )
-    if (row.state !== 'acknowledged')
+    if (!hasLocalHandoff(row.state))
       await new Promise<void>((resolve) =>
         window.setTimeout(resolve, custodyProducerBudget.intervalMs)
       )

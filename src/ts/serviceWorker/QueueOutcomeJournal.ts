@@ -151,6 +151,7 @@ function attemptRow(value: unknown): QueueAttempt {
             'complete',
             'unresolved',
             'acknowledged',
+            'released',
           ].includes(proof.state) &&
           ['original', 'auxiliary'].includes(proof.kind),
         'invalid outcome copy'
@@ -166,7 +167,9 @@ function attemptRow(value: unknown): QueueAttempt {
       requireCustody(
         Object.values(row.copies).some((copy) => copy.kind === 'original') &&
           Object.values(row.copies).every(
-            (copy) => copy.state === 'acknowledged' && isHex(copy.ready)
+            (copy) =>
+              ['acknowledged', 'released'].includes(copy.state) &&
+              isHex(copy.ready)
           ),
         'saved outcome lacks custody'
       )
