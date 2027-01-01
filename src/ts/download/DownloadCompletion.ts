@@ -18,10 +18,12 @@ export async function completeDownload(
   }
   check()
   const sidecar = captureWorkSidecar(result)
-  await saveWorkMeta.saveFor(sidecar, check, run)
-  check()
-  await saveWorkDescription.saveFor(sidecar, check, run)
-  check()
+  if (sidecar) {
+    await saveWorkMeta.saveFor(sidecar, check, run)
+    check()
+    await saveWorkDescription.saveFor(sidecar, check, run)
+    check()
+  }
   await downloadRecord.commitResult(result, data.diagnosticId)
   check()
 }

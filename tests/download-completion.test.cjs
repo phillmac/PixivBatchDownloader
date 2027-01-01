@@ -57,6 +57,9 @@ function harness() {
     'webextension-polyfill': browser,
     '../EVT': { EVT: { list: new Proxy({}, { get: (_, key) => key }) } },
     '../store/Store': { store: h.store },
+    './AutomationCommandBindings': {
+      getAutomationQueueIdentity: () => h.queueIdentity || 'queue',
+    },
     './DownloadRecord': {
       downloadRecord: {
         async commitResult(data) {
@@ -265,6 +268,68 @@ test('restored selection without p0 uses retained queue order, never completion 
   assert.deepEqual(captureWorkSidecar(p7), p3)
   assert.deepEqual(captureWorkSidecar(p3), p3)
 })
+
+test('disabled sidecars never inspect the queue but still commit native history', async () => {
+  const h = harness()
+  h.settings.saveMetaType0 = false
+  h.settings.saveWorkDescription = false
+  Object.defineProperty(h.store, 'resultMeta', {
+    get() {
+      throw new Error('unexpected queue access')
+    },
+  })
+  Object.defineProperty(h.store, 'result', {
+    get() {
+      throw new Error('unexpected queue access')
+    },
+  })
+  const { completeDownload } = h.load('download/DownloadCompletion.ts')
+  await completeDownload(
+    h.result,
+    { id: h.result.id, uuid: false },
+    () => true,
+    'run'
+  )
+  assert.equal(h.sent.length, 0)
+  assert.deepEqual(h.committed, [h.result])
+})
+
+test('enabled sidecar lookup indexes one large queue once rather than once per completion', () => {
+  const h = harness()
+  let reads = 0
+  const count = 10000
+  h.store.result = Array.from({ length: count }, (_, n) => ({
+    ...h.result,
+    idNum: n + 1,
+    id: `${n + 1}_p0`,
+    get original() {
+      reads++
+      return `https://example.invalid/v1/${n + 1}_p0.jpg`
+    },
+  }))
+  const { captureWorkSidecar } = h.load('download/WorkSidecarSource.ts')
+  for (const item of h.store.result)
+    assert.equal(captureWorkSidecar(item).id, item.id)
+  assert.ok(reads <= count * 4, `unexpected repeated scans: ${reads}`)
+})
+
+for (const replacement of ['queue identity', 'array', 'lifecycle']) {
+  test('sidecar source index releases a replaced queue: ' + replacement, () => {
+    const h = harness()
+    h.store.result = [h.result]
+    const { captureWorkSidecar } = h.load('download/WorkSidecarSource.ts')
+    assert.equal(captureWorkSidecar(h.result).title, 'synthetic')
+    const next = { ...h.result, title: 'replacement' }
+    if (replacement === 'array') h.store.result = [next]
+    else {
+      h.store.result[0] = next
+      if (replacement === 'queue identity')
+        h.queueIdentity = 'replacement-queue'
+      else for (const listener of h.events.get('resultChange')) listener()
+    }
+    assert.equal(captureWorkSidecar(next).title, 'replacement')
+  })
+}
 
 test('metadata waits for both formats and concurrent pages share their submission', async () => {
   const h = harness()

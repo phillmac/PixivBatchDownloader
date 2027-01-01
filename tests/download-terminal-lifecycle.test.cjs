@@ -44,7 +44,12 @@ function harness() {
     stored: { batchNo: {}, idList: {} },
     states: { busy: true, downloading: true },
     store: { result: [{ id: 'work', type: 2, index: 0 }], resultMeta: [] },
-    settings: { imageSize: 'original', ugoiraSaveAsWebP: true },
+    settings: {
+      imageSize: 'original',
+      ugoiraSaveAsWebP: true,
+      saveMetaType2: true,
+      saveMetaFormatJSON: true,
+    },
     now: 0,
   }
   let timerId = 0
