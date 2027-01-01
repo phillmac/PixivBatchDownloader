@@ -188,6 +188,9 @@ function harness() {
     },
     './AutomationCommandBindings': {
       getAutomationQueueIdentity: () => h.queueIdentity || 'original-queue',
+      getAutomationCommandBindings: () => ({
+        token: h.runIdentity || 'original-run',
+      }),
     },
     '../setting/Settings': { settings: h.settings },
     './MakeSingleNovelFile': {},
@@ -289,7 +292,17 @@ function controller(h) {
   Object.assign(ctl, {
     taskBatch: 25,
     activeCount: 1,
-    taskList: { work: { index: 0, progressBarIndex: 0 } },
+    taskList: {
+      work: {
+        index: 0,
+        progressBarIndex: 0,
+        queueIdentity: h.queueIdentity || 'original-queue',
+        versionDigest: h
+          .load('download/AssetVersion.ts')
+          .assetVersionKey(h.store.result[0]),
+        run: 'original-run',
+      },
+    },
     pause: false,
     stop: false,
     downloaded: 0,
@@ -1698,6 +1711,114 @@ for (const conflict of ['skip', 'save-error']) {
         false
       )
       assert.equal(ctl.activeCount, 1)
+    }
+  )
+}
+
+for (const drift of ['version', 'queue']) {
+  test(
+    'save result cannot claim identity changed before delivery: ' + drift,
+    async () => {
+      const h = harness(),
+        ctl = controller(h)
+      let sidecars = 0
+      h.metaCommit = async () => {
+        sidecars++
+      }
+      if (drift === 'version')
+        h.store.result[0].original = 'replacement-version'
+      else h.queueIdentity = 'same-count-replacement'
+      h.pageListener(pageResult('owned'))
+      await flush()
+      assert.equal(sidecars, 0)
+      assert.equal(h.downloadStates.states[0], 0)
+      assert.equal(ctl.pauseReason, 'native-completion-failed')
+    }
+  )
+}
+
+test('late settlement failure cannot pause a replacement run', async () => {
+  const h = harness(),
+    ctl = controller(h)
+  const old = deferred(),
+    replacement = deferred()
+  ctl.taskList.work.diagnosticId = 'old'
+  h.metaCommit = () => old.promise
+  h.pageListener(pageResult('old'))
+  await flush()
+  const task = { ...ctl.taskList.work, diagnosticId: 'new', run: 'new-run' }
+  delete task.completion
+  ctl.taskList.work = task
+  h.metaCommit = async () => {}
+  h.historyCommit = () => replacement.promise
+  h.pageListener(pageResult('new'))
+  await flush()
+  old.reject(new Error('old submission failed'))
+  await flush()
+  assert.equal(ctl.pause, false)
+  assert.equal(task.completion, 'pending')
+  assert.equal(h.downloadStates.states[0], 0)
+  replacement.resolve()
+  await flush()
+  assert.equal(ctl.pause, false)
+  assert.equal(h.downloadStates.states[0], 1)
+})
+
+for (const [original, expected] of [
+  [
+    'https://i.pximg.net/img-original/img/2026/12/31/00/00/00/123_p0.jpg',
+    '2026/12/31/00/00/00',
+  ],
+  [
+    'https://i.pximg.net/imgaz/upload/20170808/670930758.jpg',
+    'imgaz/upload/20170808',
+  ],
+  [
+    'https://i.pximg.net/imgaz/upload/20170809/670930758.jpg',
+    'imgaz/upload/20170809',
+  ],
+  ['https://example.invalid/unversioned.jpg', null],
+]) {
+  test(
+    'mandatory history commit retains supported version: ' +
+      (expected || 'reject unknown'),
+    async () => {
+      const h = harness(),
+        saved = []
+      h.dependencies['../utils/IndexedDB'] = {
+        IndexedDB: class {
+          async open() {
+            this.db = {
+              transaction(name, mode, options) {
+                assert.equal(options.durability, 'strict')
+                const tx = {
+                  objectStore: () => ({ put: (record) => saved.push(record) }),
+                }
+                queueMicrotask(() => tx.oncomplete())
+                return tx
+              },
+            }
+          }
+        },
+      }
+      h.dependencies['./DownloadRecordManager'] = {
+        DownloadRecordManager: class {},
+      }
+      const history = h.load('download/DownloadRecord.ts').downloadRecord
+      const result = { id: '123_p0', type: 0, original }
+      if (expected === null) {
+        await assert.rejects(
+          history.commitResult(result),
+          /Unsupported image history version/
+        )
+        assert.equal(saved.length, 0)
+        assert.equal(history.writesSettled, false)
+      } else {
+        await history.commitResult(result)
+        assert.equal(saved.length, 1)
+        assert.equal(saved[0].d, expected)
+        assert.equal(history.writesSettled, true)
+      }
     }
   )
 }

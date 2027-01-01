@@ -6,6 +6,10 @@ export interface TaskList {
     index: number
     progressBarIndex: number
     diagnosticId?: string
+    /** 在请求之前绑定原生队列、运行和资产版本，不在收到保存结果时重新认领。 */
+    queueIdentity: string
+    versionDigest: string
+    run: string
     /** 原生完成屏障只处理一次结果；失败后保留任务，不能因重复消息再次保存。 */
     completion?: 'pending' | 'failed'
   }

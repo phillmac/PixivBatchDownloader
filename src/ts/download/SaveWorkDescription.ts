@@ -23,9 +23,14 @@ class SaveWorkDescription {
   private pending = new Map<string, Promise<boolean | void>>()
   private hasLinkRegexp = /https?:\/\//
 
+  /** 原生运行完成或重新开始时释放版本缓存，汇总仍使用原有抓取事件。 */
   private bindEvents() {
     // 当开始新的抓取时，清空保存的 id 列表
-    for (const event of [EVT.list.crawlStart, EVT.list.downloadComplete]) {
+    for (const event of [
+      EVT.list.crawlStart,
+      EVT.list.downloadStart,
+      EVT.list.downloadComplete,
+    ]) {
       window.addEventListener(event, () => this.savedIds.clear())
     }
 
@@ -62,9 +67,10 @@ class SaveWorkDescription {
   }
 
   /** 原生控制器等待副产物提交；失败不登记完成，后续恢复保留明确的未完成位置。 */
-  public async saveFor(data: Result, check: () => void) {
+  public async saveFor(data: Result, check: () => void, run = '') {
     check()
     const key = JSON.stringify([
+      run,
       data.idNum,
       data.uploadDate,
       data.original.substring(0, data.original.lastIndexOf('/')),

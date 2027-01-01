@@ -21,9 +21,14 @@ class SaveWorkMeta {
 
   private readonly CRLF = '\n' // txt 文件中使用的换行符
 
+  /** 原生运行完成或重新开始时释放版本缓存；旧承诺仍检查原槽位所有权。 */
   private bindEvents() {
     // 当开始新的抓取，以及下载完毕时，清空保存的 id 列表
-    const resetIdsEvt = [EVT.list.crawlStart, EVT.list.downloadComplete]
+    const resetIdsEvt = [
+      EVT.list.crawlStart,
+      EVT.list.downloadStart,
+      EVT.list.downloadComplete,
+    ]
     resetIdsEvt.forEach((evt) => {
       window.addEventListener(evt, () => {
         this.savedIds.clear()
@@ -63,9 +68,10 @@ class SaveWorkMeta {
   }
 
   /** 原生控制器等待副产物提交；失败不登记完成，后续恢复保留明确的未完成位置。 */
-  public async saveFor(data: Result, check: () => void) {
+  public async saveFor(data: Result, check: () => void, run = '') {
     check()
     const key = JSON.stringify([
+      run,
       data.idNum,
       data.uploadDate,
       data.original.substring(0, data.original.lastIndexOf('/')),

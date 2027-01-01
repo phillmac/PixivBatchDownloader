@@ -1,8 +1,9 @@
 import {
   registerAutomationDownload,
   getAutomationQueueIdentity,
+  getAutomationCommandBindings,
 } from './AutomationCommandBindings'
-import { assetVersionFields } from './AssetVersion'
+import { assetVersionKey } from './AssetVersion'
 import { completeDownload } from './DownloadCompletion'
 import { managedCrawlBlocksDownload } from './ManagedCrawlAutomation'
 import browser from 'webextension-polyfill'
@@ -819,15 +820,13 @@ class DownloadControl {
       const result = store.result[task.index]
       if (!result || result.id !== data.id)
         throw new Error('Download completion position changed')
-      const queue = getAutomationQueueIdentity()
-      const version = JSON.stringify(assetVersionFields(result))
       const current = () =>
         !this.stop &&
         task.completion === 'pending' &&
         this.taskList[data.id] === task &&
         store.result[task.index] === result &&
-        getAutomationQueueIdentity() === queue &&
-        JSON.stringify(assetVersionFields(result)) === version &&
+        getAutomationQueueIdentity() === task.queueIdentity &&
+        assetVersionKey(result) === task.versionDigest &&
         downloadStates.states[task.index] === 0 &&
         this.pauseReason !== 'native-completion-failed'
       if (data.diagnosticId)
@@ -839,7 +838,7 @@ class DownloadControl {
           }
         )
       URL.revokeObjectURL(data.blobURLFront)
-      await completeDownload(result, data, current)
+      await completeDownload(result, data, current, task.run)
       if (!current()) throw new Error('Download completion ownership changed')
       EVT.fire('downloadSuccess', data)
       if (!current() || !this.downloadOrSkipAFile(data, true))
@@ -855,7 +854,8 @@ class DownloadControl {
     } catch (error) {
       task.completion = 'failed'
       console.error('原生下载完成结算失败，保留未完成位置', error)
-      this.pauseDownload('native-completion-failed')
+      if (this.taskList[data.id] === task)
+        this.pauseDownload('native-completion-failed')
     }
   }
 
@@ -927,7 +927,13 @@ class DownloadControl {
       return false
     } else {
       const workData = store.result[index]
-      const task: TaskList[string] = { index, progressBarIndex }
+      const task: TaskList[string] = {
+        index,
+        progressBarIndex,
+        queueIdentity: getAutomationQueueIdentity(),
+        versionDigest: assetVersionKey(workData),
+        run: getAutomationCommandBindings().token,
+      }
       this.taskList[workData.id] = task
       this.activeCount++
       const argument: downloadArgument = {

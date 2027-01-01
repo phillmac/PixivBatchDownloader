@@ -207,3 +207,28 @@ test('owner drift during data conversion prevents the browser message', async ()
   await failed
   assert.equal(h.sent.length, 0)
 })
+
+test('replacement run does not inherit a sidecar promise owned by the previous run', async () => {
+  const h = harness()
+  let oldOwner = true
+  const old = h.description.saveFor(
+    h.result,
+    () => {
+      if (!oldOwner) throw new Error('old owner changed')
+    },
+    'old-run'
+  )
+  const rejected = assert.rejects(old, /old owner changed/)
+  await flush()
+  oldOwner = false
+  const next = h.description.saveFor(h.result, () => {}, 'new-run')
+  await flush()
+  assert.equal(h.sent.length, 2)
+  h.sent[0].resolve()
+  await rejected
+  assert.equal(h.description.savedIds.size, 0)
+  h.sent[1].resolve()
+  await next
+  assert.equal(h.description.savedIds.size, 1)
+  assert.equal(h.description.pending.size, 0)
+})

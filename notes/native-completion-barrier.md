@@ -11,6 +11,10 @@ checks the same task, queue, position, bitmap and asset-version fields again, th
 emits success and advances. Failed settlement retains the incomplete slot and
 pauses intake. A duplicate result cannot restart the failed operation or satisfy a
 second position. A replaced task, changed version or stopped queue cannot advance.
+Queue and version bindings are captured before the request starts. Late failures
+from replaced tasks cannot pause the new run, and sidecar promises are scoped to
+their owning run. History also handles the existing Pixivision upload-date format
+without changing the stored format for ordinary Pixiv originals.
 
 Auxiliary producers use the exact result supplied by the controller. Concurrent
 pages share a pending submission for the same work version; a failed submission

@@ -8,16 +8,17 @@ import { saveWorkDescription } from './SaveWorkDescription'
 export async function completeDownload(
   result: Result,
   data: DonwloadSuccessData,
-  current: () => boolean
+  current: () => boolean,
+  run: string
 ) {
   const check = () => {
     if (!current() || result.id !== data.id || data.uuid)
       throw new Error('Download completion ownership changed')
   }
   check()
-  await saveWorkMeta.saveFor(result, check)
+  await saveWorkMeta.saveFor(result, check, run)
   check()
-  await saveWorkDescription.saveFor(result, check)
+  await saveWorkDescription.saveFor(result, check, run)
   check()
   await downloadRecord.commitResult(result, data.diagnosticId)
   check()

@@ -51,6 +51,7 @@ class DownloadRecord {
   // 从图片 url 里取出日期字符串的正则表达式
   private readonly dateRegExp = /img\/(.*)\//
 
+  /** 初始化历史数据库；写入结果由原生完成屏障显式等待。 */
   private async init() {
     await this.initDB()
   }
@@ -85,7 +86,14 @@ class DownloadRecord {
     // '2021/10/11/00/00/06'
     // 为了保持向后兼容，这里不做修改
     if (result.type !== 3) {
-      return result.original.match(this.dateRegExp)![1]
+      const date = result.original.match(this.dateRegExp)?.[1]
+      if (date) return date
+      // Pixivision cosplay 使用独立的上传日期路径，不能把它当作损坏的 Pixiv 原图。
+      const pixivision = result.original.match(
+        /^https:\/\/i\.pximg\.net\/imgaz\/upload\/(\d{8})\/[^/?#]+$/
+      )
+      if (pixivision) return `imgaz/upload/${pixivision[1]}`
+      throw new Error('Unsupported image history version')
     } else {
       // 小说作品使用 uploadDate，返回值如
       // '2021-09-03T14:31:03+00:00'
