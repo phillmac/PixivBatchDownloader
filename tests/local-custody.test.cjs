@@ -146,7 +146,7 @@ function harness() {
   h.sender = {
     tab: { id: 3 },
     frameId: 0,
-    documentId: '12345678-1234-1234-1234-123456789abc',
+    documentId: 'C7573765C5CB35E8E02491010AED7FFD',
   }
   h.currentDocument = h.sender.documentId
   h.identity = {
@@ -192,6 +192,55 @@ test('unavailable journal never authorizes a save; a later bounded attempt can r
   h.unavailable = false
   assert.equal((await h.send(request)).state, 'saving')
   assert.equal(h.calls.length, 1)
+})
+
+test('browser document tokens and UUIDs remain exact across journal restore and handoff', async () => {
+  for (const documentId of [
+    'C7573765C5CB35E8E02491010AED7FFD',
+    '12345678-1234-1234-1234-123456789abc',
+  ]) {
+    const h = harness()
+    h.sender.documentId = documentId
+    h.currentDocument = documentId
+    const row = await h.send(h.request())
+    h.restart()
+    assert.equal(
+      (await h.journal.read(row.copy)).owner.browserDocument,
+      documentId
+    )
+    h.complete()
+    await h.send(h.bound(row, 'reconcile'))
+    await h.send(h.bound(row, 'acknowledge', { readyDigest: 'a'.repeat(64) }))
+    assert.equal(h.messages[0].options.documentId, documentId)
+    const differentCase =
+      documentId === documentId.toLowerCase()
+        ? documentId.toUpperCase()
+        : documentId.toLowerCase()
+    await assert.rejects(
+      h.send(h.bound(row, 'read'), { ...h.sender, documentId: differentCase }),
+      /copy owner changed/
+    )
+  }
+})
+
+test('absent or malformed browser document tokens fail before reserving or saving', async () => {
+  for (const documentId of [
+    undefined,
+    '',
+    'a'.repeat(31),
+    'g'.repeat(32),
+    '-'.repeat(36),
+    '123456781234-1234-1234-123456789abc',
+    'a'.repeat(200),
+  ]) {
+    const h = harness()
+    await assert.rejects(
+      h.send(h.request(), { ...h.sender, documentId }),
+      /missing browser document identity/
+    )
+    assert.equal(h.calls.length, 0)
+    assert.equal((await h.journal.page()).length, 0)
+  }
 })
 
 test('actual worker commits intent before one save; completion awaits durable host acknowledgement', async () => {

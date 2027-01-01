@@ -5,6 +5,7 @@ import {
   copyIntent,
   copyPath,
   custodyDigest,
+  isBrowserDocument,
   isHex,
   requireCustody,
 } from '../download/CustodyProtocol'
@@ -23,8 +24,7 @@ export class CustodyWorker {
       sender.tab?.id !== undefined &&
         sender.frameId === 0 &&
         'documentId' in sender &&
-        typeof sender.documentId === 'string' &&
-        /^[0-9a-f-]{36}$/.test(sender.documentId),
+        isBrowserDocument(sender.documentId),
       'missing browser document identity'
     )
     return { tab: sender.tab.id, browserDocument: sender.documentId }

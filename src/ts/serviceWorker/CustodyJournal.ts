@@ -4,6 +4,7 @@ import {
   canonical,
   custodyDigest,
   custodyLimits,
+  isBrowserDocument,
   isHex,
   requireCustody,
 } from '../download/CustodyProtocol'
@@ -79,8 +80,7 @@ export function validateCustodyRow(value: unknown): CustodyRow {
       owner.tab >= 0 &&
       typeof owner.document === 'string' &&
       /^[0-9:-]{1,200}$/.test(owner.document) &&
-      typeof owner.browserDocument === 'string' &&
-      /^[0-9a-f-]{36}$/.test(owner.browserDocument) &&
+      isBrowserDocument(owner.browserDocument) &&
       owner.id === `${intent.identity.work}_p${intent.identity.page}` &&
       typeof owner.diagnostic === 'string' &&
       owner.diagnostic.length > 0 &&

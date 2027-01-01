@@ -47,6 +47,16 @@ export function isHex(value: unknown, length = 64): value is string {
   )
 }
 
+/** 浏览器文档标记有十六进制 token 和 UUID 两种表示；原样保存并精确比较。 */
+export function isBrowserDocument(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    /^(?:[0-9A-Fa-f]{32}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$/.test(
+      value
+    )
+  )
+}
+
 /** 只编码协议的 JSON 数据，与 Python 的排序、ASCII 转义及结尾换行一致。 */
 export function canonical(value: unknown): string {
   const encode = (item: unknown): string => {
