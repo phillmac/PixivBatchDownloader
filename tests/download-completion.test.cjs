@@ -511,3 +511,34 @@ test('replacement run does not inherit a sidecar promise owned by the previous r
   assert.equal(h.description.savedIds.size, 1)
   assert.equal(h.description.pending.size, 0)
 })
+
+for (const suffix of ['', ' (1)', ' (2)']) {
+  test('native completion commits the original work with browser filename suffix ' + JSON.stringify(suffix), async () => {
+    const h = harness()
+    h.store.result = [h.result]
+    const { completeDownload } = h.load('download/DownloadCompletion.ts')
+    const data = {
+      id: h.result.id,
+      uuid: false,
+      browserDownloadId: 42,
+      browserSetFilename: '/downloads/synthetic/123_p0' + suffix + '.jpg',
+    }
+    const files = await settle(h, completeDownload(h.result, data, () => true, 'native-run'))
+    assert.equal(files.length, 3)
+    assert.ok(files.every(file => file.name.includes('123_p0') && !file.name.includes(suffix || '(never)')))
+    assert.deepEqual(h.committed, [h.result])
+  })
+}
+
+test('UUID filename rejection still prevents native history commit', async () => {
+  const h = harness()
+  h.store.result = [h.result]
+  const { completeDownload } = h.load('download/DownloadCompletion.ts')
+  await assert.rejects(completeDownload(h.result, {
+    id: h.result.id,
+    uuid: true,
+    browserSetFilename: '/downloads/12345678-abcd-abcd-abcd-123456789abc.jpg',
+  }, () => true, 'native-run'), /ownership changed/)
+  assert.equal(h.committed.length, 0)
+  assert.equal(h.sent.length, 0)
+})
