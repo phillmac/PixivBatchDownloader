@@ -3995,3 +3995,21 @@ test('repeated completion cannot rebind discovery after a same-size result repla
     replacement.queueIdentity
   )
 })
+
+test('native import guard accepts completed ordinary queue but not new or stopped work', async () => {
+  const h = harness({busy:false, downloading:false, pause:false, stop:false,
+    bookmarkMode:false, taskCount:0, waitingCount:0, remainingDownload:0,
+    resultLength:3}, null)
+  h.store.result = [{}, {}, {}]
+  h.fire('crawlComplete')
+  assert.equal(h.exports.canReplaceCurrentQueue(), false)
+  h.fire('downloadStart')
+  await new Promise(resolve => setTimeout(resolve, 5))
+  h.fire('downloadComplete')
+  assert.equal(h.exports.canReplaceCurrentQueue(), true)
+  h.fire('resultChange')
+  assert.equal(h.exports.canReplaceCurrentQueue(), false)
+  h.fire('downloadStart')
+  h.fire('downloadStop')
+  assert.equal(h.exports.canReplaceCurrentQueue(), false)
+})
