@@ -358,6 +358,25 @@ window.addEventListener(EVT.list.resume, () => {
   }
 })
 
+/** Synchronous final import guard; durable state is checked by the importer. */
+export function canReplaceCurrentQueue() {
+  const c = downloadDiagnostics.automationSnapshot()
+  if (
+    states.busy || c.busy || c.downloading || c.pause || c.stop ||
+    c.bookmarkMode || c.taskCount !== 0 || c.waitingCount !== 0 ||
+    c.remainingDownload !== 0 || getManagedCrawlArm() ||
+    managedCrawlBlocksDownload() || managedCrawlRequiresReload()
+  ) return false
+  if (store.result.length === 0) return true
+  const url = normalizeUrl(window.location.href)
+  const start = lifecycle.downloadStarted
+  const end = lifecycle.downloadCompleted
+  return !!start && !!end && start.url === url && end.url === url &&
+    start.at < end.at &&
+    (!lifecycle.downloadStopped || lifecycle.downloadStopped.at < end.at) &&
+    (!lifecycle.downloadPaused || lifecycle.downloadPaused.at < end.at)
+}
+
 /** 返回供外部自动化读取的稳定下载器状态。 */
 export async function getAutomationStatus() {
   const requestedUrl = normalizeUrl(window.location.href)
