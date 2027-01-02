@@ -2139,6 +2139,8 @@ test('imported results bind the queue to the current page URL', async () => {
       return { msgBox: { error() {}, warning() {}, success() {} } }
     if (name === '../filter/Filter')
       return { filter: { check: async () => true } }
+    if (name === './AutomationStatus') return { canReplaceCurrentQueue: () => true }
+    if (name === './Resume') return { resume: { getSavedTaskStatus: async () => null, prepareImportReplacement: () => true } }
     if (name === '../Tools')
       return { Tools: { getWorkTypeString: () => 'artwork' } }
     throw new Error(`unexpected require ${name}`)
@@ -2237,6 +2239,8 @@ test('import refuses to replace results when a crawl takes ownership during filt
           },
         },
       }
+    if (name === './AutomationStatus') return { canReplaceCurrentQueue: () => true }
+    if (name === './Resume') return { resume: { getSavedTaskStatus: async () => null, prepareImportReplacement: () => true } }
     if (name === '../Tools')
       return { Tools: { getWorkTypeString: () => 'artwork' } }
     throw new Error(`unexpected require ${name}`)
