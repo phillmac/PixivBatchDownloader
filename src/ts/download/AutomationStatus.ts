@@ -358,6 +358,25 @@ window.addEventListener(EVT.list.resume, () => {
   }
 })
 
+/** Synchronous final import guard; durable state is checked by the importer. */
+export function canReplaceCurrentQueue() {
+  const c = downloadDiagnostics.automationSnapshot()
+  if (
+    states.busy || c.busy || c.downloading || c.pause || c.stop ||
+    c.bookmarkMode || c.taskCount !== 0 || c.waitingCount !== 0 ||
+    c.remainingDownload !== 0 || getManagedCrawlArm() ||
+    managedCrawlBlocksDownload() || managedCrawlRequiresReload()
+  ) return false
+  if (store.result.length === 0) return true
+  const url = normalizeUrl(window.location.href)
+  const start = lifecycle.downloadStarted
+  const end = lifecycle.downloadCompleted
+  return !!start && !!end && start.url === url && end.url === url &&
+    start.at < end.at &&
+    (!lifecycle.downloadStopped || lifecycle.downloadStopped.at < end.at) &&
+    (!lifecycle.downloadPaused || lifecycle.downloadPaused.at < end.at)
+}
+
 /** 返回供外部自动化读取的稳定下载器状态。 */
 export async function getAutomationStatus() {
   const requestedUrl = normalizeUrl(window.location.href)
@@ -577,6 +596,7 @@ export function getAutomationCrawlIdList() {
 
 /** 在隔离世界暴露只读自动化查询函数。 */
 const automationGlobal = globalThis as typeof globalThis & {
+  __PBD_NATIVE_IMPORT_COMPLETION_GUARD__?: true
   __PBD_AUTOMATION_STATUS__?: typeof getAutomationStatus
   __PBD_AUTOMATION_PROFILE_ASSETS__?: typeof getAutomationProfileAssets
   __PBD_AUTOMATION_PROFILE_ASSET_DATA__?: typeof getAutomationProfileAssetData
@@ -588,6 +608,7 @@ const automationGlobal = globalThis as typeof globalThis & {
   __PBD_AUTOMATION_ARM_CRAWL__?: typeof armManagedCrawl
   __PBD_AUTOMATION_ABORT_CRAWL__?: typeof abortManagedCrawl
 }
+automationGlobal.__PBD_NATIVE_IMPORT_COMPLETION_GUARD__ = true
 automationGlobal.__PBD_AUTOMATION_STATUS__ = getAutomationStatus
 automationGlobal.__PBD_AUTOMATION_PROFILE_ASSETS__ = getAutomationProfileAssets
 automationGlobal.__PBD_AUTOMATION_PROFILE_ASSET_DATA__ =

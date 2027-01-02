@@ -105,6 +105,7 @@ class Resume {
   private readonly invalidatedRestoreTaskIds = new Set<number>()
   /** 表示恢复因 busy 被跳过或中途打断，下一次 idle 时必须重试。 */
   private restorePending = false
+  private pendingPersistenceOperations = 0
   /** 清除持久化数据时递增；使已排队/进行中的保存请求失效。 */
   private persistenceGeneration = 0
   /** 旧版无摘要任务的进程内标量缓存，避免状态轮询反复读取大数组。 */
@@ -213,6 +214,7 @@ class Resume {
   /** 不只检查位图相等；待保存请求、事务和失败都阻止生命周期边界。 */
   public get writesSettled() {
     return (
+      this.pendingPersistenceOperations === 0 &&
       !this.needPutStates &&
       !this.managedStateWritesBlocked &&
       !this.stateWriteFailed &&
@@ -220,6 +222,15 @@ class Resume {
       !this.saveDataDraining &&
       this.pendingSaveRequests.length === 0
     )
+  }
+
+  /** Commit an import only after the caller has checked durable absence. */
+  public prepareImportReplacement() {
+    if (!this.writesSettled || this.lifecycleTask !== undefined ||
+        this.taskId || this.currentMeta) return false
+    this.restoreGeneration++
+    this.restorePending = false
+    return true
   }
 
   /** 在任何生命周期 await 前冻结已确认空闲的任务；同一冻结可只读核对。 */
@@ -419,13 +430,21 @@ class Resume {
     const clearDataEv = [EVT.list.downloadComplete, EVT.list.downloadStop]
     for (const ev of clearDataEv) {
       window.addEventListener(ev, async () => {
-        this.clearData(ev)
+        this.pendingPersistenceOperations++
+        try {
+          await this.clearData(ev)
+        } finally {
+          this.pendingPersistenceOperations--
+        }
       })
     }
 
     // 清空已保存的抓取结果
     window.addEventListener(EVT.list.clearSavedCrawl, () => {
-      this.clearSavedCrawl()
+      this.pendingPersistenceOperations++
+      void this.clearSavedCrawl().finally(() => {
+        this.pendingPersistenceOperations--
+      })
     })
   }
 
@@ -529,8 +548,10 @@ class Resume {
     this.fenceManagedStateWrites()
     const normalizedUrl = this.normalizeURL(url)
     const generation = this.persistenceGeneration
-    const sharedGeneration = await this.getSharedGeneration()
-    return new Promise<void>((resolve, reject) => {
+    this.pendingPersistenceOperations++
+    try {
+      const sharedGeneration = await this.getSharedGeneration()
+      return await new Promise<void>((resolve, reject) => {
       const pending = this.pendingSaveRequests.find(
         (request) => request.url === normalizedUrl
       )
@@ -547,7 +568,10 @@ class Resume {
         })
       }
       void this.drainSaveDataQueue()
-    })
+      })
+    } finally {
+      this.pendingPersistenceOperations--
+    }
   }
 
   /** 串行处理保存请求，并只在真正开始写入时复制大型结果/状态数组。 */

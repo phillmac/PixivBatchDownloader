@@ -2139,6 +2139,8 @@ test('imported results bind the queue to the current page URL', async () => {
       return { msgBox: { error() {}, warning() {}, success() {} } }
     if (name === '../filter/Filter')
       return { filter: { check: async () => true } }
+    if (name === './AutomationStatus') return { canReplaceCurrentQueue: () => true }
+    if (name === './Resume') return { resume: { getSavedTaskStatus: async () => null, prepareImportReplacement: () => true } }
     if (name === '../Tools')
       return { Tools: { getWorkTypeString: () => 'artwork' } }
     throw new Error(`unexpected require ${name}`)
@@ -2237,6 +2239,8 @@ test('import refuses to replace results when a crawl takes ownership during filt
           },
         },
       }
+    if (name === './AutomationStatus') return { canReplaceCurrentQueue: () => true }
+    if (name === './Resume') return { resume: { getSavedTaskStatus: async () => null, prepareImportReplacement: () => true } }
     if (name === '../Tools')
       return { Tools: { getWorkTypeString: () => 'artwork' } }
     throw new Error(`unexpected require ${name}`)
@@ -3994,4 +3998,22 @@ test('repeated completion cannot rebind discovery after a same-size result repla
     replacement.crawlDiscovery.queueIdentity,
     replacement.queueIdentity
   )
+})
+
+test('native import guard accepts completed ordinary queue but not new or stopped work', async () => {
+  const h = harness({busy:false, downloading:false, pause:false, stop:false,
+    bookmarkMode:false, taskCount:0, waitingCount:0, remainingDownload:0,
+    resultLength:3}, null)
+  h.store.result = [{}, {}, {}]
+  h.fire('crawlComplete')
+  assert.equal(h.exports.canReplaceCurrentQueue(), false)
+  h.fire('downloadStart')
+  await new Promise(resolve => setTimeout(resolve, 5))
+  h.fire('downloadComplete')
+  assert.equal(h.exports.canReplaceCurrentQueue(), true)
+  h.fire('resultChange')
+  assert.equal(h.exports.canReplaceCurrentQueue(), false)
+  h.fire('downloadStart')
+  h.fire('downloadStop')
+  assert.equal(h.exports.canReplaceCurrentQueue(), false)
 })
