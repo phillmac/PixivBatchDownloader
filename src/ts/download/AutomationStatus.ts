@@ -596,6 +596,7 @@ export function getAutomationCrawlIdList() {
 
 /** 在隔离世界暴露只读自动化查询函数。 */
 const automationGlobal = globalThis as typeof globalThis & {
+  __PBD_NATIVE_IMPORT_COMPLETION_GUARD__?: true
   __PBD_AUTOMATION_STATUS__?: typeof getAutomationStatus
   __PBD_AUTOMATION_PROFILE_ASSETS__?: typeof getAutomationProfileAssets
   __PBD_AUTOMATION_PROFILE_ASSET_DATA__?: typeof getAutomationProfileAssetData
@@ -607,6 +608,7 @@ const automationGlobal = globalThis as typeof globalThis & {
   __PBD_AUTOMATION_ARM_CRAWL__?: typeof armManagedCrawl
   __PBD_AUTOMATION_ABORT_CRAWL__?: typeof abortManagedCrawl
 }
+automationGlobal.__PBD_NATIVE_IMPORT_COMPLETION_GUARD__ = true
 automationGlobal.__PBD_AUTOMATION_STATUS__ = getAutomationStatus
 automationGlobal.__PBD_AUTOMATION_PROFILE_ASSETS__ = getAutomationProfileAssets
 automationGlobal.__PBD_AUTOMATION_PROFILE_ASSET_DATA__ =
