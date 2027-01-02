@@ -606,8 +606,8 @@ browser.runtime.onMessage.addListener(async function (
 
   if (tabId === undefined) return false
 
-  // 当存在同名文件时，默认覆写，但前台也可以指定处理方式
-  const conflictAction = msg.conflictAction || 'overwrite'
+  // 当存在同名文件时，默认保留同名文件并自动添加编号，但前台也可以指定处理方式
+  const conflictAction = msg.conflictAction || 'uniquify'
 
   // 下载作品的文件
   if (msg.msg === 'save_work_file') {
