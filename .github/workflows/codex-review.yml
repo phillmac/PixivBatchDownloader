@@ -1,0 +1,438 @@
+name: Codex review
+run-name: "Codex review PR #${{ inputs.pr }} @ ${{ inputs.head_sha }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+        type: string
+      head_sha:
+        description: Exact pull request head SHA to review
+        required: true
+        type: string
+
+concurrency:
+  group: codex-review-${{ inputs.pr }}-${{ inputs.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: [self-hosted, Linux, X64, ppbd-codex]
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      base_sha: ${{ steps.pr.outputs.base_sha }}
+      head_sha: ${{ steps.pr.outputs.head_sha }}
+      trusted_sha: ${{ steps.pr.outputs.trusted_sha }}
+    steps:
+      - name: Verify dedicated review runner identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = "vps-3d8afc00"
+          test "$(id -un)" = "github-runner"
+          test "$RUNNER_OS" = "Linux"
+      - name: Resolve and validate pull request
+        id: pr
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ inputs.pr }}
+          EXPECTED_HEAD_SHA: ${{ inputs.head_sha }}
+        with:
+          script: |
+            const prNumber = Number(process.env.PR_NUMBER);
+            if (!Number.isInteger(prNumber) || prNumber <= 0) {
+              core.setFailed(`Invalid pull request number: ${process.env.PR_NUMBER}`);
+              return;
+            }
+            const defaultRef = `refs/heads/${context.payload.repository.default_branch}`;
+            if (context.ref !== defaultRef) {
+              core.setFailed(`Codex review workflow must run from ${defaultRef}, not ${context.ref}`);
+              return;
+            }
+            const {data: pr} = await github.rest.pulls.get({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+            });
+            if (pr.state !== "open") {
+              core.setFailed(`PR #${prNumber} is ${pr.state}, not open`);
+              return;
+            }
+            if (pr.head.sha !== process.env.EXPECTED_HEAD_SHA) {
+              core.setFailed(`PR #${prNumber} head moved: expected ${process.env.EXPECTED_HEAD_SHA}, current ${pr.head.sha}`);
+              return;
+            }
+            core.setOutput("base_sha", pr.base.sha);
+            core.setOutput("head_sha", pr.head.sha);
+            core.setOutput("trusted_sha", context.sha);
+
+  review:
+    needs: prepare
+    env:
+      CODEX_CLI_VERSION: '0.159.2'
+    runs-on: [self-hosted, Linux, X64, ppbd-codex]
+    # Reserve seven minutes for always() cleanup before GitHub's job timeout.
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      final_message: ${{ steps.codex.outputs.final-message }}
+    steps:
+      - name: Verify dedicated review runner identity
+        id: runner_identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = "vps-3d8afc00"
+          test "$(id -un)" = "github-runner"
+          test "$RUNNER_OS" = "Linux"
+          echo 'verified=true' >> "$GITHUB_OUTPUT"
+      - name: Require OpenAI API key
+        shell: bash
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          if [[ -z "${OPENAI_API_KEY}" ]]; then
+            echo "::error::OPENAI_API_KEY repository secret is not configured"
+            exit 1
+          fi
+
+      - name: Check out trusted review configuration
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.trusted_sha }}
+          path: trusted
+          persist-credentials: false
+
+      - name: Check out exact pull request head
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.head_sha }}
+          fetch-depth: 0
+          path: reviewed
+          persist-credentials: false
+
+      - name: Verify review range
+        shell: bash
+        env:
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+        run: |
+          test "$(git -C reviewed rev-parse HEAD)" = "${HEAD_SHA}"
+          git -C reviewed cat-file -e "${BASE_SHA}^{commit}"
+          git -C reviewed diff --no-ext-diff --raw "${BASE_SHA}...${HEAD_SHA}" -- >/dev/null
+
+      - name: Scan reviewed lockfiles and pinned review tools
+        uses: phillmac/npm-compromise-scan@872814bd96028b114f16d8e7238d54ec2935295b
+        with:
+          directory: reviewed
+          required-locks: |
+            package-lock.json
+          extra-packages: |
+            @openai/codex@${{ env.CODEX_CLI_VERSION }}
+            @openai/codex-responses-api-proxy@${{ env.CODEX_CLI_VERSION }}
+
+      - name: Set up pinned Node runtime for Codex
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24.22.0'
+
+      - name: Reject competing Node 24 toolcache versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          # codex-action@v1 internally runs setup-node with node-version "24".
+          # The runner processes only one job at a time; if a second 24.x
+          # exists, fail before API usage rather than selecting a different one.
+          test "$(node --version)" = "v24.22.0"
+          pinned="$RUNNER_TOOL_CACHE/node/24.22.0/x64/bin/node"
+          test -x "$pinned"
+          test "$(readlink -f "$(command -v node)")" = "$(readlink -f "$pinned")"
+          for candidate in "$RUNNER_TOOL_CACHE"/node/24.*; do
+            [[ -e "$candidate" ]] || continue
+            if [[ "$(basename "$candidate")" != "24.22.0" ]]; then
+              echo "::error::Unexpected Node 24 toolcache entry: $candidate"
+              exit 1
+            fi
+          done
+
+      - name: Grant read-only access to separate Codex reviewer
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -un)" = github-runner
+          id ppbd-codex-reviewer
+          command -v setfacl
+          # Reviewer gets only directory traversal on the persistent
+          # runner; repository and runtime tool files are read-only.
+          for path in /opt/actions-runner \
+                      /opt/actions-runner/_work \
+                      "$RUNNER_TOOL_CACHE" \
+                      "$(dirname "$GITHUB_WORKSPACE")" \
+                      "$GITHUB_WORKSPACE"; do
+            test -d "$path"
+            setfacl -m u:ppbd-codex-reviewer:x "$path"
+          done
+          for path in "$GITHUB_WORKSPACE/trusted" "$GITHUB_WORKSPACE/reviewed"; do
+            setfacl -R -m u:ppbd-codex-reviewer:rX "$path"
+          done
+          # npm installs a pinned CLI under the selected Node toolchain.
+          test -d "$RUNNER_TOOL_CACHE/node"
+          setfacl -R -m u:ppbd-codex-reviewer:rX "$RUNNER_TOOL_CACHE/node"
+          find "$RUNNER_TOOL_CACHE/node" -type d \
+            -exec setfacl -m d:u:ppbd-codex-reviewer:rX {} +
+
+      - name: Reset stale Codex proxy configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          home=/home/ppbd-codex-reviewer/.codex
+          test -d "$home" && test ! -L "$home"
+          file="$home/config.toml"
+          test ! -L "$file"
+          # codex-action appends a model_provider on every invocation.
+          # Persistent runners must start with a clean, single provider
+          # configuration or Codex fails parsing duplicate keys.
+          rm -f -- "$file"
+          test ! -e "$file"
+
+      - name: Run Codex review
+        id: codex
+        # GitHub job timeouts skip later always() steps. Bound Codex separately.
+        timeout-minutes: 38
+        uses: openai/codex-action@v1
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          codex-version: ${{ env.CODEX_CLI_VERSION }}
+          output-file: /home/ppbd-codex-reviewer/.codex/review-output-${{ github.run_id }}.md
+          permission-profile: ':read-only'
+          safety-strategy: unprivileged-user
+          codex-user: ppbd-codex-reviewer
+          working-directory: ${{ github.workspace }}/reviewed
+          output-schema-file: ${{ github.workspace }}/trusted/.github/codex-review-schema.json
+          prompt: |
+            Review pull request #${{ inputs.pr }} at the exact head
+            ${{ needs.prepare.outputs.head_sha }}.
+
+            Review only the changes in this range:
+            ${{ needs.prepare.outputs.base_sha }}...${{ needs.prepare.outputs.head_sha }}
+
+            Do not modify the checkout. Focus on correctness, regressions,
+            security, data loss, race conditions, and missing tests.
+
+            Return only the structured result required by the supplied schema.
+            `summary` is a concise overall review summary. If there are no
+            findings, use exactly "No findings." as the summary and return an
+            empty findings array.
+
+            Each finding must identify the most precise line visible in the
+            reviewed diff. Use RIGHT for additions or right-side context and
+            LEFT for deletions. Paths are repository-relative. Do not invent a
+            different location merely to make a finding inline-commentable.
+
+      - name: Verify Codex action did not change the pinned Node runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(node --version)" = "v24.22.0"
+          pinned="$RUNNER_TOOL_CACHE/node/24.22.0/x64/bin/node"
+          test "$(readlink -f "$(command -v node)")" = "$(readlink -f "$pinned")"
+
+      - name: Clean per-run Codex proxy files
+        if: always() && steps.runner_identity.outputs.verified == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          home=/home/ppbd-codex-reviewer/.codex
+          # A completed or failed action may orphan its localhost proxy.
+          # Terminate only this run's proxy, owned by the runner account.
+          node <<'NODE'
+          const fs=require('node:fs');
+          const info='/home/ppbd-codex-reviewer/.codex/'+process.env.GITHUB_RUN_ID+'.json';
+          const uid=process.getuid();
+          for(const pid of fs.readdirSync('/proc')){
+            if(!/^\d+$/.test(pid))continue;
+            try{
+              const status=fs.readFileSync('/proc/'+pid+'/status','utf8');
+              const match=/^Uid:\s*(\d+)/m.exec(status);
+              if(!match||Number(match[1])!==uid)continue;
+              const args=fs.readFileSync('/proc/'+pid+'/cmdline')
+                .toString().split('\0').filter(Boolean);
+              const at=args.indexOf('--server-info');
+              if(at<0||args[at+1]!==info||
+                  !args.some(x=>x.includes('codex-responses-api-proxy')))continue;
+              process.kill(Number(pid),'SIGTERM');
+              console.log('Stopped completed run proxy PID '+pid);
+            }catch(error){
+              if(!['ENOENT','ESRCH','EACCES','EPERM'].includes(error.code))throw error;
+            }
+          }
+          NODE
+          test -d "$home" && test ! -L "$home"
+          for file in "$home/config.toml" "$home/${{ github.run_id }}.json"                       "$home/review-output-${{ github.run_id }}.md"; do
+            test ! -L "$file"
+            rm -f -- "$file"
+          done
+
+      - name: Remove reviewed checkout from persistent runner
+        if: always() && steps.runner_identity.outputs.verified == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Never trust the PR's own cleanup scripts; remove only the
+          # fixed GitHub Actions checkout paths after the action exits.
+          for path in "$GITHUB_WORKSPACE/reviewed" "$GITHUB_WORKSPACE/trusted"; do
+            if [[ -e "$path" && ! -L "$path" ]]; then
+              chmod -R u+rwX "$path" || true
+              rm -rf -- "$path"
+            fi
+          done
+
+  report:
+    needs: [prepare, review]
+    if: always() && needs.prepare.result == 'success'
+    runs-on: [self-hosted, Linux, X64, ppbd-codex]
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Verify dedicated review runner identity
+        id: runner_identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_NAME" = "vps-3d8afc00"
+          test "$(id -un)" = "github-runner"
+          test "$RUNNER_OS" = "Linux"
+          echo 'verified=true' >> "$GITHUB_OUTPUT"
+      - name: Check out trusted publisher code
+        if: needs.review.result == 'success'
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.trusted_sha }}
+          path: trusted
+          persist-credentials: false
+
+      - name: Fetch immutable reviewed diff as data
+        if: needs.review.result == 'success'
+        uses: actions/github-script@v7
+        env:
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+          REVIEW_DIFF: ${{ runner.temp }}/codex-review.diff
+        with:
+          script: |
+            const fs = require("fs");
+            const response = await github.request("GET /repos/{owner}/{repo}/compare/{basehead}", {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              basehead: `${process.env.BASE_SHA}...${process.env.HEAD_SHA}`,
+              headers: {accept: "application/vnd.github.diff"},
+            });
+            fs.writeFileSync(process.env.REVIEW_DIFF, String(response.data), "utf8");
+
+      - name: Build native review payload with trusted code
+        if: needs.review.result == 'success'
+        shell: bash
+        env:
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+          REVIEW_MESSAGE: ${{ needs.review.outputs.final_message }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          printf '%s' "${REVIEW_MESSAGE}" > "${RUNNER_TEMP}/codex-review-result.json"
+          trusted/bin/codex-review-payload \
+            --result "${RUNNER_TEMP}/codex-review-result.json" \
+            --diff "${RUNNER_TEMP}/codex-review.diff" \
+            --head-sha "${HEAD_SHA}" \
+            --run-url "${RUN_URL}" \
+            --output "${RUNNER_TEMP}/codex-review-payload.json"
+
+      - name: Publish native pull request review
+        if: needs.review.result == 'success'
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ inputs.pr }}
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+          REVIEW_PAYLOAD: ${{ runner.temp }}/codex-review-payload.json
+        with:
+          script: |
+            const fs = require("fs");
+            const prNumber = Number(process.env.PR_NUMBER);
+            const payload = JSON.parse(fs.readFileSync(process.env.REVIEW_PAYLOAD, "utf8"));
+            if (payload.commit_id !== process.env.HEAD_SHA) {
+              core.setFailed(`Review payload commit ${payload.commit_id} does not match reviewed head ${process.env.HEAD_SHA}`);
+              return;
+            }
+            const assertCurrent = async (phase) => {
+              const {data: pr} = await github.rest.pulls.get({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                pull_number: prNumber,
+              });
+              if (pr.head.sha !== process.env.HEAD_SHA || pr.base.sha !== process.env.BASE_SHA) {
+                core.setFailed(`PR #${prNumber} moved ${phase}: reviewed ${process.env.BASE_SHA}...${process.env.HEAD_SHA}, current ${pr.base.sha}...${pr.head.sha}`);
+                return false;
+              }
+              return true;
+            };
+            if (!(await assertCurrent("before publishing"))) return;
+            const {data: review} = await github.rest.pulls.createReview({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: prNumber,
+              ...payload,
+            });
+            if (!(await assertCurrent("during publishing"))) {
+              core.warning(`Review ${review.html_url || review.id} is anchored to the previous head and this workflow will not count as current.`);
+            }
+
+      - name: Report failed review run
+        if: steps.runner_identity.outputs.verified == 'true' && needs.review.result != 'success'
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ inputs.pr }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+          REVIEW_RESULT: ${{ needs.review.result }}
+        with:
+          script: |
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: Number(process.env.PR_NUMBER),
+              body: `Codex workflow review for \`${process.env.HEAD_SHA}\` ended with **review ${process.env.REVIEW_RESULT}**. [Workflow run](${runUrl})`,
+            });
+
+      - name: Report publisher failure
+        if: failure() && steps.runner_identity.outputs.verified == 'true' && needs.review.result == 'success'
+        uses: actions/github-script@v7
+        env:
+          PR_NUMBER: ${{ inputs.pr }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head_sha }}
+        with:
+          script: |
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: Number(process.env.PR_NUMBER),
+              body: `Codex workflow review publisher failed for \`${process.env.HEAD_SHA}\`. [Workflow run](${runUrl})`,
+            });
+
+      - name: Remove trusted publisher checkout
+        if: always() && steps.runner_identity.outputs.verified == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          path="$GITHUB_WORKSPACE/trusted"
+          if [[ -e "$path" && ! -L "$path" ]]; then
+            chmod -R u+rwX "$path" || true
+            rm -rf -- "$path"
+          fi
