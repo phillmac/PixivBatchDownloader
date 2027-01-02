@@ -4234,3 +4234,32 @@ test('failed copy intent persistence leaves the native obligation and issues no 
   assert.equal(rows[0].state, 'pending')
   assert.equal(h.native.snapshot().failed, true)
 })
+
+test('import commitment invalidates pending restoration and rejects retained native task', async () => {
+  const h = lifecycleHarness({ nativeStorage: true })
+  const f = h.newDocument(1)
+  await f.initialize()
+  const r = f.resume
+  r.restorePending = true
+  const generation = r.restoreGeneration
+  assert.equal(r.prepareImportReplacement(), true)
+  assert.equal(r.restoreGeneration, generation + 1)
+  assert.equal(r.restorePending, false)
+  await f.initialize(true)
+  assert.ok(await r.getSavedTaskStatus())
+  assert.equal(r.prepareImportReplacement(), false)
+  f.db.db.close()
+})
+
+test('import commitment refuses pending persistence operations', async () => {
+  const h = lifecycleHarness({ nativeStorage: true })
+  const f = h.newDocument(1)
+  await f.initialize()
+  const r = f.resume
+  r.pendingPersistenceOperations++
+  assert.equal(r.writesSettled, false)
+  assert.equal(r.prepareImportReplacement(), false)
+  r.pendingPersistenceOperations--
+  assert.equal(r.prepareImportReplacement(), true)
+  f.db.db.close()
+})
