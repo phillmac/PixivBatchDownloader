@@ -19,7 +19,7 @@ concurrency:
 
 jobs:
   prepare:
-    runs-on: [self-hosted, Linux, X64, ppbd-codex]
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       pull-requests: read
@@ -28,13 +28,6 @@ jobs:
       head_sha: ${{ steps.pr.outputs.head_sha }}
       trusted_sha: ${{ steps.pr.outputs.trusted_sha }}
     steps:
-      - name: Verify dedicated review runner identity
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$RUNNER_NAME" = "vps-3d8afc00"
-          test "$(id -un)" = "github-runner"
-          test "$RUNNER_OS" = "Linux"
       - name: Resolve and validate pull request
         id: pr
         uses: actions/github-script@v7
@@ -74,7 +67,7 @@ jobs:
     needs: prepare
     env:
       CODEX_CLI_VERSION: '0.159.2'
-    runs-on: [self-hosted, Linux, X64, ppbd-codex]
+    runs-on: ubuntu-24.04
     # Reserve seven minutes for always() cleanup before GitHub's job timeout.
     timeout-minutes: 45
     permissions:
@@ -82,15 +75,6 @@ jobs:
     outputs:
       final_message: ${{ steps.codex.outputs.final-message }}
     steps:
-      - name: Verify dedicated review runner identity
-        id: runner_identity
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$RUNNER_NAME" = "vps-3d8afc00"
-          test "$(id -un)" = "github-runner"
-          test "$RUNNER_OS" = "Linux"
-          echo 'verified=true' >> "$GITHUB_OUTPUT"
       - name: Require OpenAI API key
         shell: bash
         env:
@@ -141,65 +125,6 @@ jobs:
         with:
           node-version: '24.22.0'
 
-      - name: Reject competing Node 24 toolcache versions
-        shell: bash
-        run: |
-          set -euo pipefail
-          # codex-action@v1 internally runs setup-node with node-version "24".
-          # The runner processes only one job at a time; if a second 24.x
-          # exists, fail before API usage rather than selecting a different one.
-          test "$(node --version)" = "v24.22.0"
-          pinned="$RUNNER_TOOL_CACHE/node/24.22.0/x64/bin/node"
-          test -x "$pinned"
-          test "$(readlink -f "$(command -v node)")" = "$(readlink -f "$pinned")"
-          for candidate in "$RUNNER_TOOL_CACHE"/node/24.*; do
-            [[ -e "$candidate" ]] || continue
-            if [[ "$(basename "$candidate")" != "24.22.0" ]]; then
-              echo "::error::Unexpected Node 24 toolcache entry: $candidate"
-              exit 1
-            fi
-          done
-
-      - name: Grant read-only access to separate Codex reviewer
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(id -un)" = github-runner
-          id ppbd-codex-reviewer
-          command -v setfacl
-          # Reviewer gets only directory traversal on the persistent
-          # runner; repository and runtime tool files are read-only.
-          for path in /opt/actions-runner \
-                      /opt/actions-runner/_work \
-                      "$RUNNER_TOOL_CACHE" \
-                      "$(dirname "$GITHUB_WORKSPACE")" \
-                      "$GITHUB_WORKSPACE"; do
-            test -d "$path"
-            setfacl -m u:ppbd-codex-reviewer:x "$path"
-          done
-          for path in "$GITHUB_WORKSPACE/trusted" "$GITHUB_WORKSPACE/reviewed"; do
-            setfacl -R -m u:ppbd-codex-reviewer:rX "$path"
-          done
-          # npm installs a pinned CLI under the selected Node toolchain.
-          test -d "$RUNNER_TOOL_CACHE/node"
-          setfacl -R -m u:ppbd-codex-reviewer:rX "$RUNNER_TOOL_CACHE/node"
-          find "$RUNNER_TOOL_CACHE/node" -type d \
-            -exec setfacl -m d:u:ppbd-codex-reviewer:rX {} +
-
-      - name: Reset stale Codex proxy configuration
-        shell: bash
-        run: |
-          set -euo pipefail
-          home=/home/ppbd-codex-reviewer/.codex
-          test -d "$home" && test ! -L "$home"
-          file="$home/config.toml"
-          test ! -L "$file"
-          # codex-action appends a model_provider on every invocation.
-          # Persistent runners must start with a clean, single provider
-          # configuration or Codex fails parsing duplicate keys.
-          rm -f -- "$file"
-          test ! -e "$file"
-
       - name: Run Codex review
         id: codex
         # GitHub job timeouts skip later always() steps. Bound Codex separately.
@@ -208,10 +133,9 @@ jobs:
         with:
           openai-api-key: ${{ secrets.OPENAI_API_KEY }}
           codex-version: ${{ env.CODEX_CLI_VERSION }}
-          output-file: /home/ppbd-codex-reviewer/.codex/review-output-${{ github.run_id }}.md
+          output-file: ${{ runner.temp }}/codex-review-output.md
           permission-profile: ':read-only'
-          safety-strategy: unprivileged-user
-          codex-user: ppbd-codex-reviewer
+          safety-strategy: drop-sudo
           working-directory: ${{ github.workspace }}/reviewed
           output-schema-file: ${{ github.workspace }}/trusted/.github/codex-review-schema.json
           prompt: |
@@ -234,82 +158,15 @@ jobs:
             LEFT for deletions. Paths are repository-relative. Do not invent a
             different location merely to make a finding inline-commentable.
 
-      - name: Verify Codex action did not change the pinned Node runtime
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$(node --version)" = "v24.22.0"
-          pinned="$RUNNER_TOOL_CACHE/node/24.22.0/x64/bin/node"
-          test "$(readlink -f "$(command -v node)")" = "$(readlink -f "$pinned")"
-
-      - name: Clean per-run Codex proxy files
-        if: always() && steps.runner_identity.outputs.verified == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          home=/home/ppbd-codex-reviewer/.codex
-          # A completed or failed action may orphan its localhost proxy.
-          # Terminate only this run's proxy, owned by the runner account.
-          node <<'NODE'
-          const fs=require('node:fs');
-          const info='/home/ppbd-codex-reviewer/.codex/'+process.env.GITHUB_RUN_ID+'.json';
-          const uid=process.getuid();
-          for(const pid of fs.readdirSync('/proc')){
-            if(!/^\d+$/.test(pid))continue;
-            try{
-              const status=fs.readFileSync('/proc/'+pid+'/status','utf8');
-              const match=/^Uid:\s*(\d+)/m.exec(status);
-              if(!match||Number(match[1])!==uid)continue;
-              const args=fs.readFileSync('/proc/'+pid+'/cmdline')
-                .toString().split('\0').filter(Boolean);
-              const at=args.indexOf('--server-info');
-              if(at<0||args[at+1]!==info||
-                  !args.some(x=>x.includes('codex-responses-api-proxy')))continue;
-              process.kill(Number(pid),'SIGTERM');
-              console.log('Stopped completed run proxy PID '+pid);
-            }catch(error){
-              if(!['ENOENT','ESRCH','EACCES','EPERM'].includes(error.code))throw error;
-            }
-          }
-          NODE
-          test -d "$home" && test ! -L "$home"
-          for file in "$home/config.toml" "$home/${{ github.run_id }}.json"                       "$home/review-output-${{ github.run_id }}.md"; do
-            test ! -L "$file"
-            rm -f -- "$file"
-          done
-
-      - name: Remove reviewed checkout from persistent runner
-        if: always() && steps.runner_identity.outputs.verified == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Never trust the PR's own cleanup scripts; remove only the
-          # fixed GitHub Actions checkout paths after the action exits.
-          for path in "$GITHUB_WORKSPACE/reviewed" "$GITHUB_WORKSPACE/trusted"; do
-            if [[ -e "$path" && ! -L "$path" ]]; then
-              chmod -R u+rwX "$path" || true
-              rm -rf -- "$path"
-            fi
-          done
-
   report:
     needs: [prepare, review]
     if: always() && needs.prepare.result == 'success'
-    runs-on: [self-hosted, Linux, X64, ppbd-codex]
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       issues: write
       pull-requests: write
     steps:
-      - name: Verify dedicated review runner identity
-        id: runner_identity
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$RUNNER_NAME" = "vps-3d8afc00"
-          test "$(id -un)" = "github-runner"
-          test "$RUNNER_OS" = "Linux"
-          echo 'verified=true' >> "$GITHUB_OUTPUT"
       - name: Check out trusted publisher code
         if: needs.review.result == 'success'
         uses: actions/checkout@v5
@@ -394,7 +251,7 @@ jobs:
             }
 
       - name: Report failed review run
-        if: steps.runner_identity.outputs.verified == 'true' && needs.review.result != 'success'
+        if: needs.review.result != 'success'
         uses: actions/github-script@v7
         env:
           PR_NUMBER: ${{ inputs.pr }}
@@ -411,7 +268,7 @@ jobs:
             });
 
       - name: Report publisher failure
-        if: failure() && steps.runner_identity.outputs.verified == 'true' && needs.review.result == 'success'
+        if: failure() && needs.review.result == 'success'
         uses: actions/github-script@v7
         env:
           PR_NUMBER: ${{ inputs.pr }}
@@ -426,13 +283,3 @@ jobs:
               body: `Codex workflow review publisher failed for \`${process.env.HEAD_SHA}\`. [Workflow run](${runUrl})`,
             });
 
-      - name: Remove trusted publisher checkout
-        if: always() && steps.runner_identity.outputs.verified == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          path="$GITHUB_WORKSPACE/trusted"
-          if [[ -e "$path" && ! -L "$path" ]]; then
-            chmod -R u+rwX "$path" || true
-            rm -rf -- "$path"
-          fi
