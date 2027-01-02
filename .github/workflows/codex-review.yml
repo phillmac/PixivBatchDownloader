@@ -346,7 +346,7 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s' "${REVIEW_MESSAGE}" > "${RUNNER_TEMP}/codex-review-result.json"
-          trusted/bin/codex-review-payload \
+          python3 trusted/bin/codex-review-payload \
             --result "${RUNNER_TEMP}/codex-review-result.json" \
             --diff "${RUNNER_TEMP}/codex-review.diff" \
             --head-sha "${HEAD_SHA}" \
