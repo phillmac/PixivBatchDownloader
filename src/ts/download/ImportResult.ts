@@ -93,7 +93,7 @@ class ImportResult {
     if (
       durable || window.location.href !== url ||
       states.busy || currentCrawl() !== generationAtStart ||
-      !resume.writesSettled || !canReplaceCurrentQueue()
+      !canReplaceCurrentQueue() || !resume.prepareImportReplacement()
     ) {
       toast.error(lang.transl('_当前任务尚未完成'))
       return
