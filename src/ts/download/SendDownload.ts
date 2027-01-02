@@ -14,7 +14,7 @@ class SendDownload {
    * @param downloadMethod `downloadsAPI` 使用浏览器 downloads API，可以创建子文件夹保存文件；`anchorDownload` 使用 A 标签下载，该方法会忽略文件夹，直接把文件保存到下载目录里。
    *
    * 提示：如果这个文件是某个抓取结果的附带文件，则应该根据 settings.rememberTheLastSaveLocation 来决定使用哪种下载方式。
-   * @param conflictAction downloads API 遇到同名文件时的处理方式。如果未指定，后台脚本默认会使用 overwrite
+   * @param conflictAction downloads API 遇到同名文件时的处理方式。如果未指定，后台脚本默认会使用 uniquify
    * @param check 附属保存的所有权检查；异步转换完成后必须仍属于原任务。
    * @param handoff 受监督队列的本地封存屏障；存在时不调用传统保存或锚点。
    */

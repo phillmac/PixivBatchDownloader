@@ -511,3 +511,111 @@ test('replacement run does not inherit a sidecar promise owned by the previous r
   assert.equal(h.description.savedIds.size, 1)
   assert.equal(h.description.pending.size, 0)
 })
+
+for (const suffix of ['', ' (1)', ' (2)']) {
+  test('native completion commits the original work with browser filename suffix ' + JSON.stringify(suffix), async () => {
+    const h = harness()
+    h.store.result = [h.result]
+    const { completeDownload } = h.load('download/DownloadCompletion.ts')
+    const data = {
+      id: h.result.id,
+      uuid: false,
+      browserDownloadId: 42,
+      browserSetFilename: '/downloads/synthetic/123_p0' + suffix + '.jpg',
+    }
+    const files = await settle(h, completeDownload(h.result, data, () => true, 'native-run'))
+    assert.equal(files.length, 3)
+    assert.ok(files.every(file => file.name.includes('123_p0') && !file.name.includes(suffix || '(never)')))
+    assert.deepEqual(h.committed, [h.result])
+  })
+}
+
+test('UUID filename rejection still prevents native history commit', async () => {
+  const h = harness()
+  h.store.result = [h.result]
+  const { completeDownload } = h.load('download/DownloadCompletion.ts')
+  await assert.rejects(completeDownload(h.result, {
+    id: h.result.id,
+    uuid: true,
+    browserSetFilename: '/downloads/12345678-abcd-abcd-abcd-123456789abc.jpg',
+  }, () => true, 'native-run'), /ownership changed/)
+  assert.equal(h.committed.length, 0)
+  assert.equal(h.sent.length, 0)
+})
+
+test('controller advances native bitmap and finishes queue for suffixed browser completion messages', async () => {
+  const h = harness()
+  h.settings.saveMetaType0 = false
+  h.settings.saveWorkDescription = false
+  const second = { ...h.result, id: '124_p0', idNum: 124 }
+  h.store.result = [h.result, second]
+  h.store.waitingIdList = []
+  const bitmap = [0, 0]
+  const events = []
+  const timers = []
+  let listener
+  const noop = () => {}
+  const fs = require('node:fs')
+  const path = require('node:path')
+  const ts = require('typescript')
+  const exports = {}
+  const deps = {
+    'webextension-polyfill': { default: { runtime: {
+      onMessage: { addListener(fn) { listener = fn } }, sendMessage: noop,
+    } } },
+    '../EVT': { EVT: { list: new Proxy({}, { get: (_, key) => key }), fire: (name) => events.push(name) } },
+    '../store/Store': { store: h.store },
+    '../store/States': { states: { downloading: true } },
+    './AutomationCommandBindings': { getAutomationQueueIdentity: () => 'queue' },
+    './AssetVersion': { assetVersionKey: (result) => result.id },
+    './DownloadCompletion': h.load('download/DownloadCompletion.ts'),
+    './DownloadStates': { downloadStates: {
+      states: bitmap, setState: (i, value) => { bitmap[i] = value },
+      downloadedCount: () => bitmap.filter(x => x === 1).length,
+    } },
+    './ProgressBar': { progressBar: { setTotalProgress: noop } },
+    './DownloadDiagnostics': { downloadDiagnostics: { enter: noop, finish: noop } },
+    '../Log': { log: { log: noop, success: noop, persistentRefresh: noop } },
+    '../Language': { lang: { transl: s => s } },
+  }
+  const source = fs.readFileSync(path.join(__dirname, '../src/ts/download/DownloadControl.ts'), 'utf8')
+    .replace('new DownloadControl()', 'exports.Controller = DownloadControl')
+  vm.runInNewContext(ts.transpileModule(source, { compilerOptions: {
+    module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022,
+  } }).outputText, {
+    exports, require: key => deps[key] || {}, console,
+    URL: { revokeObjectURL: noop },
+    window: { addEventListener: noop, setTimeout: fn => timers.push(fn), clearTimeout: noop },
+  })
+  const ctl = Object.create(exports.Controller.prototype)
+  Object.assign(ctl, { taskBatch: 1, thread: 2, activeCount: 2, downloaded: 0,
+    errorIdList: [], taskList: Object.fromEntries(h.store.result.map((item, index) => [
+      item.id, { index, progressBarIndex: index, queueIdentity: 'queue',
+        versionDigest: item.id, diagnosticId: 'diag-' + index, run: 'native' },
+    ])) })
+  ctl.bindEvents()
+  const message = index => ({ msg: 'downloaded', data: {
+    id: h.store.result[index].id, diagnosticId: 'diag-' + index, uuid: false,
+    browserDownloadId: index + 1, browserSetFilename: '/downloads/shared (' + (index + 1) + ').jpg',
+  } })
+  listener(message(1))
+  await flush()
+  assert.deepEqual(bitmap, [0, 1])
+  assert.equal(ctl.activeCount, 1)
+  assert.equal(h.store.remainingDownload, 1)
+  listener(message(1))
+  await flush()
+  assert.equal(h.committed.length, 1)
+  listener(message(0))
+  await flush()
+  assert.deepEqual(bitmap, [1, 1])
+  assert.equal(ctl.activeCount, 0)
+  assert.equal(h.store.remainingDownload, 0)
+  assert.equal(Object.keys(ctl.taskList).length, 0)
+  assert.deepEqual(h.committed, [second, h.result])
+  assert.equal(events.filter(e => e === 'downloadSuccess').length, 2)
+  assert.equal(events.filter(e => e === 'downloadPositionSettled').length, 2)
+  assert.equal(events.includes('downloadComplete'), false)
+  timers.forEach(fn => fn())
+  assert.equal(events.filter(e => e === 'downloadComplete').length, 1)
+})
