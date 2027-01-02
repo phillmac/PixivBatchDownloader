@@ -13,6 +13,8 @@ import { toast } from '../Toast'
 import { msgBox } from '../MsgBox'
 import { filter } from '../filter/Filter'
 import { Tools } from '../Tools'
+import { canReplaceCurrentQueue } from './AutomationStatus'
+import { resume } from './Resume'
 
 class ImportResult {
   constructor() {
@@ -85,7 +87,15 @@ class ImportResult {
     }
 
     // 文件选择和过滤期间可能开始了新的抓取；导入不能覆盖新的所有者。
-    if (states.busy || currentCrawl() !== generationAtStart) {
+    const url = window.location.href
+    const durable = await resume.getSavedTaskStatus()
+    // No await between the final native guard and replacement.
+    if (
+      durable || window.location.href !== url ||
+      states.busy || currentCrawl() !== generationAtStart ||
+      !resume.writesSettled || !canReplaceCurrentQueue()
+    ) {
+      toast.error(lang.transl('_当前任务尚未完成'))
       return
     }
     if (generationAtStart !== null) {
