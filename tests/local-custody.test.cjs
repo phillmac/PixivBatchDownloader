@@ -242,6 +242,7 @@ function lifecycleHarness(options = {}) {
         './DownloadStates': { downloadStates: f.downloadStates },
       })
     }
+    f.listeners = new Map()
     const context = vm.createContext({
       console,
       location,
@@ -262,7 +263,11 @@ function lifecycleHarness(options = {}) {
         location,
         setTimeout,
         clearTimeout,
-        addEventListener() {},
+        addEventListener(name, fn) {
+          const list = f.listeners.get(name) || []
+          list.push(fn)
+          f.listeners.set(name, list)
+        },
         removeEventListener() {},
         setInterval: (fn) => f.intervals.push(fn),
       },
@@ -4261,5 +4266,61 @@ test('import commitment refuses pending persistence operations', async () => {
   assert.equal(r.prepareImportReplacement(), false)
   r.pendingPersistenceOperations--
   assert.equal(r.prepareImportReplacement(), true)
+  f.db.db.close()
+})
+
+test('import waits for actual delayed ordinary checkpoint cleanup', async () => {
+  const h = lifecycleHarness({ nativeStorage: true })
+  const f = h.newDocument(1)
+  await f.initialize(true)
+  const r = f.resume
+  r.legacyCleanupAllowed = () => true
+  const original = f.db.deleteMany.bind(f.db)
+  let release, entered
+  const started = new Promise(resolve => { entered = resolve })
+  f.db.deleteMany = async (...args) => {
+    entered()
+    await new Promise(resolve => { release = resolve })
+    return original(...args)
+  }
+  const cleanup = f.listeners.get('downloadComplete').map(fn => fn())
+  await started
+  assert.equal(r.writesSettled, false)
+  assert.equal(r.prepareImportReplacement(), false)
+  assert.ok(await r.getSavedTaskStatus())
+  release()
+  await Promise.all(cleanup)
+  assert.equal(await r.getSavedTaskStatus(), null)
+  assert.equal(r.prepareImportReplacement(), true)
+  f.db.db.close()
+})
+
+test('import waits for actual save before shared generation read completes', async () => {
+  const h = lifecycleHarness({ nativeStorage: true })
+  const f = h.newDocument(1)
+  await f.initialize()
+  const r = f.resume
+  r.legacyCleanupAllowed = () => true
+  h.store.URLWhenCrawlStart = 'https://www.pixiv.net/en/users/1'
+  h.store.crawlCompleteTime = new Date()
+  f.downloadStates.replace([-1,-1,-1])
+  const original = f.db.get.bind(f.db)
+  let release, entered
+  const started = new Promise(resolve => { entered = resolve })
+  f.db.get = async (...args) => {
+    if (args[0] === 'resumeControl' && !release) {
+      entered()
+      await new Promise(resolve => { release = resolve })
+    }
+    return original(...args)
+  }
+  const saving = r.saveData()
+  await started
+  assert.equal(r.writesSettled, false)
+  assert.equal(r.prepareImportReplacement(), false)
+  release()
+  await saving
+  assert.ok(await r.getSavedTaskStatus())
+  assert.equal(r.prepareImportReplacement(), false)
   f.db.db.close()
 })
